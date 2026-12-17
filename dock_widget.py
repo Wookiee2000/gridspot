@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 
 from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtNetwork import QNetworkRequest
+from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 from qgis.PyQt.QtWidgets import (
     QComboBox,
     QDockWidget,
@@ -42,12 +42,14 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 from qgis.core import (
+    NULL,
     QgsApplication,
     QgsCategorizedSymbolRenderer,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransformContext,
     QgsDistanceArea,
     QgsFeature,
+    QgsFeatureRequest,
     QgsFillSymbol,
     QgsField,
     QgsGeometry,
@@ -79,6 +81,8 @@ BANDS = [
     "17m", "15m", "12m", "10m", "6m", "2m", "70cm",
 ]
 SETTINGS_QTH_KEY = "ham_logger/home_qth"
+ROLE_PROPERTY = "ham_logger/role"   # custom layer property used to re-find our layers
+SPOTS_TIMEOUT_MS = 20_000           # abort a hung POTA request after 20 s
 DISTANCE_RINGS_KM = [1000, 2500, 5000, 10000, 15000]
 
 # Spectrum-style band palette: dark purple (low bands) → green (20m) → red (high bands)
@@ -111,6 +115,30 @@ def _layer_alive(layer):
         return False
 
 
+def _text(value):
+    """Attribute value as a plain string; NULL/None become "" (not "NULL")."""
+    if value is None or value == NULL:
+        return ""
+    return str(value)
+
+
+def _find_role_layer(role):
+    """Return a layer already in the project that this plugin created for
+    *role* (e.g. after a plugin reload or when a saved project is reopened),
+    so we reuse it instead of adding a duplicate."""
+    for lyr in QgsProject.instance().mapLayers().values():
+        if lyr.customProperty(ROLE_PROPERTY) == role and lyr.isValid():
+            return lyr
+    return None
+
+
+def _register_layer(layer, role):
+    """Tag *layer* with its plugin role and add it to the project."""
+    layer.setCustomProperty(ROLE_PROPERTY, role)
+    QgsProject.instance().addMapLayer(layer)
+    return layer
+
+
 # ===========================================================================
 # Main dock widget
 # ===========================================================================
@@ -131,8 +159,17 @@ class HamLoggerDockWidget(QDockWidget):
         self.night_layer     = None   # night hemisphere polygon (memory)
         self.sun_layer       = None   # subsolar point (memory)
 
-        # Async network request guard
+        # Async network request guard + watchdog for hung requests
         self._active_reply = None
+        self._reply_timed_out = False
+        self.reply_timer = QTimer(self)
+        self.reply_timer.setSingleShot(True)
+        self.reply_timer.setInterval(SPOTS_TIMEOUT_MS)
+        self.reply_timer.timeout.connect(self._on_spots_timeout)
+
+        # Last successfully parsed spot list (lets a Home QTH change
+        # recompute bearings locally instead of re-downloading)
+        self._last_spots = []
 
         # CRS to restore after AEQD toggle
         self._previous_crs = None
@@ -153,9 +190,12 @@ class HamLoggerDockWidget(QDockWidget):
         # Timer: grey-line update (60 s)
         self.sun_timer = QTimer(self)
         self.sun_timer.setInterval(60_000)
-        self.sun_timer.timeout.connect(self.update_greyline)
+        self.sun_timer.timeout.connect(self._on_sun_timer)
 
         self._build_ui()
+
+        # New / opened project: our layer references and toggle states are stale
+        QgsProject.instance().cleared.connect(self._on_project_cleared)
 
     # -----------------------------------------------------------------------
     # UI construction
@@ -195,6 +235,7 @@ class HamLoggerDockWidget(QDockWidget):
 
         self.freq_edit = QLineEdit()
         self.freq_edit.setPlaceholderText("e.g. 14074")
+        self.freq_edit.textChanged.connect(self._on_freq_changed)
 
         self.band_combo = QComboBox()
         self.band_combo.addItems(BANDS)
@@ -316,6 +357,10 @@ class HamLoggerDockWidget(QDockWidget):
         """Return the persistent GeoPackage QSO log layer, creating it if needed."""
         if _layer_alive(self.qso_layer):
             return self.qso_layer
+        existing = _find_role_layer("qso_log")
+        if existing is not None:
+            self.qso_layer = existing
+            return existing
 
         gpkg_path = os.path.join(
             QgsApplication.qgisSettingsDirPath(), "ham_logger_qsos.gpkg"
@@ -339,20 +384,30 @@ class HamLoggerDockWidget(QDockWidget):
             opts = QgsVectorFileWriter.SaveVectorOptions()
             opts.driverName = "GPKG"
             opts.layerName = "qso_log"
-            QgsVectorFileWriter.writeAsVectorFormatV3(
+            result = QgsVectorFileWriter.writeAsVectorFormatV3(
                 mem, gpkg_path, QgsCoordinateTransformContext(), opts
             )
+            if result[0] != QgsVectorFileWriter.NoError:
+                self.log_status.setText(
+                    f"❌ Could not create {gpkg_path}: {result[1]}"
+                )
+                return None
 
         layer = QgsVectorLayer(f"{gpkg_path}|layername=qso_log", "QSO Log", "ogr")
-        if layer.isValid():
-            QgsProject.instance().addMapLayer(layer)
-            self.qso_layer = layer
+        if not layer.isValid():
+            self.qso_layer = None
+            return None
+        self.qso_layer = _register_layer(layer, "qso_log")
         return self.qso_layer
 
     def _ensure_paths_layer(self):
         """Return the in-memory great-circle QSO paths layer, creating it if needed."""
         if _layer_alive(self.paths_layer):
             return self.paths_layer
+        existing = _find_role_layer("paths")
+        if existing is not None:
+            self.paths_layer = existing
+            return existing
 
         layer = QgsVectorLayer("MultiLineString?crs=EPSG:4326", "QSO Paths", "memory")
         pr = layer.dataProvider()
@@ -364,14 +419,17 @@ class HamLoggerDockWidget(QDockWidget):
         ])
         layer.updateFields()
         self._apply_band_symbology(layer, is_line=True)
-        QgsProject.instance().addMapLayer(layer)
-        self.paths_layer = layer
+        self.paths_layer = _register_layer(layer, "paths")
         return self.paths_layer
 
     def _ensure_spots_layer(self):
         """Return the in-memory live spots layer, creating it if needed."""
         if _layer_alive(self.spots_layer):
             return self.spots_layer
+        existing = _find_role_layer("spots")
+        if existing is not None:
+            self.spots_layer = existing
+            return existing
 
         layer = QgsVectorLayer("Point?crs=EPSG:4326", "Live Spots", "memory")
         pr = layer.dataProvider()
@@ -388,14 +446,17 @@ class HamLoggerDockWidget(QDockWidget):
         ])
         layer.updateFields()
         self._apply_band_symbology(layer, is_line=False)
-        QgsProject.instance().addMapLayer(layer)
-        self.spots_layer = layer
+        self.spots_layer = _register_layer(layer, "spots")
         return self.spots_layer
 
     def _ensure_rings_layer(self):
         """Return the in-memory distance rings layer, creating it if needed."""
         if _layer_alive(self.rings_layer):
             return self.rings_layer
+        existing = _find_role_layer("rings")
+        if existing is not None:
+            self.rings_layer = existing
+            return existing
 
         layer = QgsVectorLayer(
             "MultiLineString?crs=EPSG:4326", "Distance Rings", "memory"
@@ -432,14 +493,17 @@ class HamLoggerDockWidget(QDockWidget):
         layer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
         layer.setLabelsEnabled(True)
 
-        QgsProject.instance().addMapLayer(layer)
-        self.rings_layer = layer
+        self.rings_layer = _register_layer(layer, "rings")
         return self.rings_layer
 
     def _ensure_highlight_layer(self):
         """Return the in-memory highlight beam layer, creating it if needed."""
         if _layer_alive(self.highlight_layer):
             return self.highlight_layer
+        existing = _find_role_layer("highlight")
+        if existing is not None:
+            self.highlight_layer = existing
+            return existing
 
         layer = QgsVectorLayer(
             "MultiLineString?crs=EPSG:4326", "Highlight Beam", "memory"
@@ -478,13 +542,15 @@ class HamLoggerDockWidget(QDockWidget):
         layer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
         layer.setLabelsEnabled(True)
 
-        QgsProject.instance().addMapLayer(layer)
-        self.highlight_layer = layer
+        self.highlight_layer = _register_layer(layer, "highlight")
         return self.highlight_layer
 
     def _ensure_greyline_layers(self):
         """Create the night hemisphere polygon + subsolar point layers if needed."""
-        project = QgsProject.instance()
+        if not _layer_alive(self.night_layer):
+            self.night_layer = _find_role_layer("night")
+        if not _layer_alive(self.sun_layer):
+            self.sun_layer = _find_role_layer("sun")
 
         if not _layer_alive(self.night_layer):
             layer = QgsVectorLayer(
@@ -501,8 +567,7 @@ class HamLoggerDockWidget(QDockWidget):
                 "outline_width": "0.6",
             })
             layer.renderer().setSymbol(symbol)
-            project.addMapLayer(layer)
-            self.night_layer = layer
+            self.night_layer = _register_layer(layer, "night")
 
         if not _layer_alive(self.sun_layer):
             layer = QgsVectorLayer("Point?crs=EPSG:4326", "Sun Position", "memory")
@@ -521,8 +586,7 @@ class HamLoggerDockWidget(QDockWidget):
                 "size": "4.5",
             })
             layer.renderer().setSymbol(symbol)
-            project.addMapLayer(layer)
-            self.sun_layer = layer
+            self.sun_layer = _register_layer(layer, "sun")
 
     # -----------------------------------------------------------------------
     # Band-coloured categorized symbology
@@ -584,10 +648,10 @@ class HamLoggerDockWidget(QDockWidget):
             self.rebuild_distance_rings()
             status_parts.append("Distance rings updated.")
 
-        # Recompute spot bearings
-        if self.spots_table.rowCount() > 0:
-            self.fetch_spots()
-            status_parts.append("Spots bearings refreshing…")
+        # Recompute spot bearings locally from the cached spot list
+        if self._last_spots:
+            self._update_spots_layer_and_table(self._last_spots)
+            status_parts.append("Spot bearings updated.")
 
         self.log_status.setText(" ".join(status_parts))
 
@@ -617,23 +681,29 @@ class HamLoggerDockWidget(QDockWidget):
             return 0
 
         paths_layer = self._ensure_paths_layer()
-        pr = paths_layer.dataProvider()
-        pr.truncate()
+        paths_layer.dataProvider().truncate()
+        # Only fetch the three attributes we need (GPKG reads are the hot spot)
+        request = QgsFeatureRequest().setSubsetOfAttributes(
+            ["callsign", "band", "mode"], qso_layer.fields()
+        )
+        return self._append_paths(home_pt, qso_layer.getFeatures(request))
 
+    def _append_paths(self, home_pt, qso_features):
+        """Add a great-circle path for each QSO feature; return how many."""
+        paths_layer = self._ensure_paths_layer()
         new_paths = []
-        for f in qso_layer.getFeatures():
+        for f in qso_features:
             geom = f.geometry()
             if geom.isNull() or geom.isEmpty():
                 continue
-            target_pt = geom.asPoint()
             pf = self._make_path_feature(
-                home_pt, target_pt, f["callsign"], f["band"], f["mode"]
+                home_pt, geom.asPoint(), f["callsign"], f["band"], f["mode"]
             )
             if pf is not None:
                 new_paths.append(pf)
 
         if new_paths:
-            pr.addFeatures(new_paths)
+            paths_layer.dataProvider().addFeatures(new_paths)
         paths_layer.updateExtents()
         paths_layer.triggerRepaint()
         return len(new_paths)
@@ -655,6 +725,21 @@ class HamLoggerDockWidget(QDockWidget):
             if layer.fields().indexOf(name) >= 0:
                 feat.setAttribute(name, value)
         return feat
+
+    @staticmethod
+    def _provider_error(layer):
+        pr = layer.dataProvider()
+        return "; ".join(pr.errors()[-3:]) if pr.hasErrors() else "write failed"
+
+    @staticmethod
+    def _qso_key(callsign, utc_datetime, band, mode):
+        """Identity of a QSO for duplicate detection on ADIF import."""
+        return (
+            _text(callsign).upper(),
+            _text(utc_datetime)[:16],   # minute precision (TIME_ON may lack seconds)
+            _text(band).lower(),
+            _text(mode).upper(),
+        )
 
     def log_qso(self):
         callsign = self.callsign_edit.text().strip().upper()
@@ -690,7 +775,13 @@ class HamLoggerDockWidget(QDockWidget):
             "grid":         grid,
             "comment":      self.comment_edit.text().strip(),
         })
-        layer.dataProvider().addFeature(feat)
+        if not layer.dataProvider().addFeature(feat):
+            err = self._provider_error(layer)
+            self.log_status.setText(
+                f"❌ QSO NOT saved — GeoPackage write failed ({err}). "
+                "Is the file locked or read-only?"
+            )
+            return
         layer.updateExtents()
         layer.triggerRepaint()
 
@@ -712,6 +803,12 @@ class HamLoggerDockWidget(QDockWidget):
     # -----------------------------------------------------------------------
     # Beam heading readout (live, as you type the grid)
     # -----------------------------------------------------------------------
+
+    def _on_freq_changed(self, text):
+        """Auto-select the band that matches the typed frequency (kHz)."""
+        band = freq_khz_to_band(text)
+        if band in BANDS:
+            self.band_combo.setCurrentText(band)
 
     def _bearing_and_distance(self, home_pt, target_pt):
         """Return (short_path_deg, long_path_deg, distance_km) on WGS84."""
@@ -746,7 +843,9 @@ class HamLoggerDockWidget(QDockWidget):
             return
 
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            # Bytes in: ADIF field lengths are byte counts, and many Windows
+            # loggers write cp1252 rather than UTF-8 — parse_adif handles both.
+            with open(path, "rb") as fh:
                 records = parse_adif(fh.read())
         except OSError as exc:
             self.log_status.setText(f"❌ Could not read file: {exc}")
@@ -757,8 +856,18 @@ class HamLoggerDockWidget(QDockWidget):
             self.log_status.setText("❌ Could not open QSO GeoPackage layer.")
             return
 
+        # Existing QSO identities, so re-importing a file does not duplicate it
+        key_fields = ["callsign", "utc_datetime", "band", "mode"]
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        request.setSubsetOfAttributes(key_fields, layer.fields())
+        seen = {
+            self._qso_key(*(f[n] for n in key_fields))
+            for f in layer.getFeatures(request)
+        }
+
         new_feats = []
         skipped = 0
+        duplicates = 0
         for rec in records:
             call = rec.get("CALL", "").upper()
             grid = rec.get("GRIDSQUARE", "").upper()
@@ -792,13 +901,20 @@ class HamLoggerDockWidget(QDockWidget):
             if not band and freq_khz:
                 band = freq_khz_to_band(freq_khz)
 
+            mode = rec.get("MODE", "").upper()
+            key = self._qso_key(call, utc_dt, band, mode)
+            if utc_dt and key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+
             lat, lon = coords
             feat = self._new_qso_feature(layer, QgsPointXY(lon, lat), {
                 "callsign":     call,
                 "utc_datetime": utc_dt,
                 "freq_khz":     freq_khz,
                 "band":         band,
-                "mode":         rec.get("MODE", "").upper(),
+                "mode":         mode,
                 "rst_sent":     rec.get("RST_SENT", ""),
                 "rst_rcvd":     rec.get("RST_RCVD", ""),
                 "grid":         grid,
@@ -807,14 +923,28 @@ class HamLoggerDockWidget(QDockWidget):
             new_feats.append(feat)
 
         if new_feats:
-            layer.dataProvider().addFeatures(new_feats)
+            # Single batched write (the OGR provider wraps it in a transaction)
+            ok, _ = layer.dataProvider().addFeatures(new_feats)
+            if not ok:
+                self.log_status.setText(
+                    f"❌ Import failed — nothing saved ({self._provider_error(layer)})."
+                )
+                return
             layer.updateExtents()
             layer.triggerRepaint()
-            self.rebuild_paths()
+            # Existing arcs are unchanged, so only add arcs for the new QSOs —
+            # unless the paths layer doesn't exist yet, then build it fully.
+            home_pt = self._get_home_point()
+            if home_pt is not None:
+                if _layer_alive(self.paths_layer) or _find_role_layer("paths"):
+                    self._append_paths(home_pt, new_feats)
+                else:
+                    self.rebuild_paths()
 
         self.log_status.setText(
             f"✔ Imported {len(new_feats)} QSOs "
-            f"({skipped} skipped — missing callsign or grid)."
+            f"({duplicates} duplicates skipped, "
+            f"{skipped} skipped — missing callsign or grid)."
         )
 
     def export_adif(self):
@@ -830,19 +960,12 @@ class HamLoggerDockWidget(QDockWidget):
         if not path:
             return
 
+        names = ["callsign", "utc_datetime", "freq_khz", "band", "mode",
+                 "rst_sent", "rst_rcvd", "grid", "comment"]
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
         records = [
-            {
-                "callsign":    f["callsign"],
-                "utc_datetime": f["utc_datetime"],
-                "freq_khz":    f["freq_khz"],
-                "band":        f["band"],
-                "mode":        f["mode"],
-                "rst_sent":    f["rst_sent"],
-                "rst_rcvd":    f["rst_rcvd"],
-                "grid":        f["grid"],
-                "comment":     f["comment"],
-            }
-            for f in layer.getFeatures()
+            {n: _text(f[n]) for n in names}   # NULL → "" (never "NULL" in ADIF)
+            for f in layer.getFeatures(request)
         ]
 
         try:
@@ -1054,35 +1177,78 @@ class HamLoggerDockWidget(QDockWidget):
         self.spots_status.setText("Fetching POTA spots…")
         req = QNetworkRequest(QUrl(POTA_SPOTS_URL))
         nam = QgsNetworkAccessManager.instance()
+        self._reply_timed_out = False
         self._active_reply = nam.get(req)
         self._active_reply.finished.connect(self._on_spots_reply)
+        # Without a watchdog a stalled connection would leave _active_reply
+        # set forever and silently block every later refresh.
+        self.reply_timer.start()
+
+    def _on_spots_timeout(self):
+        reply = self._active_reply
+        if reply is not None:
+            self._reply_timed_out = True
+            reply.abort()   # emits finished → _on_spots_reply reports it
 
     def _on_spots_reply(self):
+        self.reply_timer.stop()
         reply = self._active_reply
         self._active_reply = None
         if reply is None:
             return
         try:
-            if reply.error():
-                self.spots_status.setText(f"❌ Network error: {reply.errorString()}")
+            if self._reply_timed_out:
+                self.spots_status.setText(
+                    f"❌ POTA request timed out after {SPOTS_TIMEOUT_MS // 1000} s "
+                    "— showing previous spots."
+                )
+                return
+            if reply.error() != QNetworkReply.NoError:
+                self.spots_status.setText(
+                    f"❌ Network error: {reply.errorString()} — showing previous spots."
+                )
+                return
+            status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+            if status is not None and status != 200:
+                self.spots_status.setText(f"❌ POTA server returned HTTP {status}.")
                 return
             payload = bytes(reply.readAll()).decode("utf-8", errors="replace")
             spots = json.loads(payload)
+            # Validate before touching the table/layer so a bad response
+            # never wipes the spots already on screen.
+            if not isinstance(spots, list):
+                raise ValueError("expected a JSON list of spots")
+            spots = [s for s in spots if isinstance(s, dict)]
+            self._last_spots = spots
             self._update_spots_layer_and_table(spots)
         except Exception as exc:
             self.spots_status.setText(f"❌ Parse error: {exc}")
         finally:
             reply.deleteLater()
 
+    def _selected_spot_key(self):
+        """(callsign, freq) of the selected spot row, or None."""
+        row = self.spots_table.currentRow()
+        if row < 0 or not self.spots_table.selectionModel().hasSelection():
+            return None
+        c, f = self.spots_table.item(row, 0), self.spots_table.item(row, 1)
+        return (c.text(), f.text()) if c and f else None
+
     def _update_spots_layer_and_table(self, spots):
         layer = self._ensure_spots_layer()
         pr = layer.dataProvider()
         pr.truncate()
-        self._clear_highlight_beam()   # stale beam no longer valid
-        self.spots_table.setRowCount(0)
+
+        # Remember the selection so a 60 s auto-refresh doesn't drop it
+        keep_key = self._selected_spot_key()
+        table = self.spots_table
+        table.blockSignals(True)          # no per-row selection callbacks
+        table.setUpdatesEnabled(False)    # one repaint instead of one per cell
+        table.setRowCount(0)
 
         home_pt = self._get_home_point()
         features = []
+        rows = []
 
         for spot in spots:
             call  = spot.get("activator", "")
@@ -1125,25 +1291,37 @@ class HamLoggerDockWidget(QDockWidget):
             feat.setGeometry(QgsGeometry.fromPointXY(target_pt))
             feat.setAttributes([call, freq, band, mode, grid, "POTA", sp, lp, dist])
             features.append(feat)
+            rows.append((call, freq, mode, grid, sp_str, lp_str, dist_str, (lat, lon)))
 
-            # Table row
-            row = self.spots_table.rowCount()
-            self.spots_table.insertRow(row)
-
-            call_item = QTableWidgetItem(call)
-            call_item.setData(Qt.UserRole, (lat, lon))   # precise coords for beam
-            self.spots_table.setItem(row, 0, call_item)
-            self.spots_table.setItem(row, 1, QTableWidgetItem(freq))
-            self.spots_table.setItem(row, 2, QTableWidgetItem(mode))
-            self.spots_table.setItem(row, 3, QTableWidgetItem(grid))
-            self.spots_table.setItem(row, 4, QTableWidgetItem(sp_str))
-            self.spots_table.setItem(row, 5, QTableWidgetItem(lp_str))
-            self.spots_table.setItem(row, 6, QTableWidgetItem(dist_str))
+        # Fill the table in one pass (row count set once, not insertRow per spot)
+        restore_row = -1
+        try:
+            table.setRowCount(len(rows))
+            for r, (call, freq, mode, grid, sp_str, lp_str, dist_str, ll) in enumerate(rows):
+                call_item = QTableWidgetItem(call)
+                call_item.setData(Qt.UserRole, ll)   # precise coords for beam
+                table.setItem(r, 0, call_item)
+                for c, text in enumerate((freq, mode, grid, sp_str, lp_str, dist_str), 1):
+                    table.setItem(r, c, QTableWidgetItem(text))
+                if keep_key == (call, freq):
+                    restore_row = r
+            if restore_row >= 0:
+                table.selectRow(restore_row)
+        finally:
+            table.setUpdatesEnabled(True)
+            table.blockSignals(False)
 
         if features:
             pr.addFeatures(features)
         layer.updateExtents()
         layer.triggerRepaint()
+
+        # Re-draw the beam for the kept selection (bearings may have changed
+        # with a new Home QTH); clear it if that spot has gone.
+        if restore_row >= 0:
+            self.on_spot_selection_changed()
+        else:
+            self._clear_highlight_beam()
         self.spots_status.setText(f"✔ Loaded {len(features)} live POTA spots.")
 
     def on_spot_double_clicked(self, row, _col):
@@ -1257,6 +1435,31 @@ class HamLoggerDockWidget(QDockWidget):
 
         return sub_lat, sub_lon, utc_str
 
+    def _on_sun_timer(self):
+        """Periodic grey-line refresh.  If the user removed the grey-line
+        layers, switch the overlay off instead of silently re-adding them
+        every minute."""
+        if not (_layer_alive(self.night_layer) and _layer_alive(self.sun_layer)):
+            self.greyline_btn.setChecked(False)   # → toggle_greyline(False)
+            return
+        self.update_greyline()
+
+    def _on_project_cleared(self):
+        """New/opened project: drop stale layer refs and reset map toggles."""
+        try:
+            self.sun_timer.stop()
+            for btn in (self.aeqd_btn, self.rings_btn, self.greyline_btn):
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.blockSignals(False)
+            self.aeqd_btn.setText("AEQD Projection")
+        except RuntimeError:   # widget already destroyed
+            return
+        self._previous_crs = None
+        self.qso_layer = self.paths_layer = self.spots_layer = None
+        self.rings_layer = self.highlight_layer = None
+        self.night_layer = self.sun_layer = None
+
     def toggle_greyline(self, enabled):
         root = QgsProject.instance().layerTreeRoot()
         if enabled:
@@ -1289,6 +1492,11 @@ class HamLoggerDockWidget(QDockWidget):
         """Stop timers and abort any in-flight network request."""
         self.refresh_timer.stop()
         self.sun_timer.stop()
+        self.reply_timer.stop()
+        try:
+            QgsProject.instance().cleared.disconnect(self._on_project_cleared)
+        except (TypeError, RuntimeError):
+            pass
         reply = self._active_reply
         if reply is not None:
             # abort() emits finished() synchronously, which re-enters

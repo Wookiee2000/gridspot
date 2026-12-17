@@ -9,9 +9,6 @@ from datetime import datetime, timezone
 # ---------------------------------------------------------------------------
 # Regex patterns for ADIF tag-length-value parsing
 # ---------------------------------------------------------------------------
-_TAG_RE = re.compile(r"<([A-Za-z0-9_]+):(\d+)(?::[A-Za-z])?>")
-_EOH_RE = re.compile(r"<eoh>", re.IGNORECASE)
-_EOR_RE = re.compile(r"<eor>", re.IGNORECASE)
 _GRID_RE = re.compile(r"^[A-R]{2}[0-9]{2}(?:[A-X]{2}(?:[0-9]{2})?)?$")
 
 # ---------------------------------------------------------------------------
@@ -82,28 +79,56 @@ def maidenhead_to_latlon(grid):
 # ADIF parser
 # ---------------------------------------------------------------------------
 
-def parse_adif(text):
-    """Parse ADIF text and return a list of uppercase-keyed field dicts."""
+_TAG_RE_B = re.compile(rb"<([A-Za-z0-9_]+):(\d+)(?::[A-Za-z])?>")
+_EOH_RE_B = re.compile(rb"<eoh>", re.IGNORECASE)
+_EOR_RE_B = re.compile(rb"<eor>", re.IGNORECASE)
+_VALUE_END = b" \t\r\n<"
+
+
+def _decode(raw):
+    """UTF-8 if valid, else Windows-1252 (common in Windows logger exports)."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _read_value(rec, start, length):
+    """Return (value, end) for a field of declared *length* at *start*.
+
+    ADIF lengths are byte counts, but some programs count characters when
+    writing non-ASCII UTF-8.  If the byte-count slice does not end at a field
+    boundary while the character-count reading does, use the latter.
+    """
+    end = start + length
+    if end < len(rec) and rec[end] not in _VALUE_END:
+        wide = rec[start:start + length * 4].decode("utf-8", errors="ignore")[:length]
+        alt_end = start + len(wide.encode("utf-8"))
+        if alt_end > end and (alt_end >= len(rec) or rec[alt_end] in _VALUE_END):
+            return wide, alt_end
+    return _decode(rec[start:end]), end
+
+
+def parse_adif(data):
+    """Parse ADIF (str or bytes) and return a list of uppercase-keyed field dicts."""
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
     # Skip header section if <EOH> is present
-    eoh_match = _EOH_RE.search(text)
-    body = text[eoh_match.end():] if eoh_match else text
+    eoh_match = _EOH_RE_B.search(raw)
+    body = raw[eoh_match.end():] if eoh_match else raw
 
     records = []
-    for raw_rec in _EOR_RE.split(body):
+    for raw_rec in _EOR_RE_B.split(body):
         if not raw_rec.strip():
             continue
         rec = {}
         pos = 0
         while pos < len(raw_rec):
-            match = _TAG_RE.search(raw_rec, pos)
+            match = _TAG_RE_B.search(raw_rec, pos)
             if not match:
                 break
-            field = match.group(1).upper()
-            length = int(match.group(2))
-            start = match.end()
-            end = start + length
-            rec[field] = raw_rec[start:end].strip()
-            pos = end
+            field = match.group(1).decode("ascii").upper()
+            value, pos = _read_value(raw_rec, match.end(), int(match.group(2)))
+            rec[field] = value.strip()
         if rec:
             records.append(rec)
     return records
@@ -119,7 +144,8 @@ def _fmt_tag(name, value):
     s = str(value).strip()
     if not s:
         return ""
-    return f"<{name}:{len(s)}>{s}"
+    # ADIF lengths are byte counts; the file is written as UTF-8
+    return f"<{name}:{len(s.encode('utf-8'))}>{s}"
 
 
 def format_adif(records, program_id="QGIS Ham Logger"):
