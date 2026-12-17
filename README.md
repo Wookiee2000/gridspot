@@ -11,7 +11,8 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
   into a GeoPackage at `<QGIS profile>/ham_logger_qsos.gpkg` (layer `qso_log`).
 - ADIF import / export (pure Python, ADIF 3.1.4). Re-importing a file skips QSOs already in the log
   (same callsign, date/time to the minute, band and mode). UTF-8 and Windows-1252 files are both read.
-- Home QTH (Maidenhead grid, saved in settings) with great-circle beam lines to every contact, coloured by band.
+- Home QTH — your operating location as a Maidenhead grid (IO91wm) or decimal `lat, lon`, saved in settings. There is no default: the panel asks for it the first time it opens and shows a red warning until it is set, because every beam heading, path, distance ring and the AEQD centre is calculated from it. Great-circle beam lines to every contact, coloured by band.
+- Basemap toggle — OpenStreetMap tiles (needs internet) or the world map bundled with QGIS (works offline), always placed at the bottom of the layer list.
 - Beam heading readout: short path / long path bearing and distance.
 - Azimuthal equidistant (AEQD) projection toggle centred on your QTH.
 - Geodesic distance rings (1000, 2500, 5000, 10000, 15000 km).

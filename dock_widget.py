@@ -32,6 +32,7 @@ from qgis.PyQt.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -59,6 +60,7 @@ from qgis.core import (
     QgsPalLayerSettings,
     QgsPointXY,
     QgsProject,
+    QgsRasterLayer,
     QgsRendererCategory,
     QgsSettings,
     QgsTextBufferSettings,
@@ -68,7 +70,10 @@ from qgis.core import (
     QgsVectorLayerSimpleLabeling,
 )
 
-from .adif_utils import format_adif, freq_khz_to_band, maidenhead_to_latlon, parse_adif
+from .adif_utils import (
+    format_adif, freq_khz_to_band, latlon_to_maidenhead, maidenhead_to_latlon,
+    parse_adif, parse_location,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -84,6 +89,17 @@ SETTINGS_QTH_KEY = "ham_logger/home_qth"
 ROLE_PROPERTY = "ham_logger/role"   # custom layer property used to re-find our layers
 SPOTS_TIMEOUT_MS = 20_000           # abort a hung POTA request after 20 s
 DISTANCE_RINGS_KM = [1000, 2500, 5000, 10000, 15000]
+
+# Background map choices: (label, kind).  "osm" needs internet; "world" is
+# the Natural Earth world map bundled with every QGIS install (offline).
+BASEMAP_OSM = "OpenStreetMap (online)"
+BASEMAP_WORLD = "QGIS world map (offline)"
+BASEMAPS = [BASEMAP_OSM, BASEMAP_WORLD]
+SETTINGS_BASEMAP_KEY = "ham_logger/basemap"
+OSM_XYZ_URI = (
+    "type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    "&zmin=0&zmax=19"
+)
 
 # Spectrum-style band palette: dark purple (low bands) → green (20m) → red (high bands)
 BAND_COLORS = {
@@ -196,6 +212,8 @@ class HamLoggerDockWidget(QDockWidget):
 
         # New / opened project: our layer references and toggle states are stale
         QgsProject.instance().cleared.connect(self._on_project_cleared)
+        # Basemap removed by hand in the Layers panel -> switch toggle off
+        QgsProject.instance().layersRemoved.connect(self._on_layers_removed)
 
     # -----------------------------------------------------------------------
     # UI construction
@@ -218,16 +236,26 @@ class HamLoggerDockWidget(QDockWidget):
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
 
         # Home QTH
-        saved_qth = self.settings.value(SETTINGS_QTH_KEY, "IO93", type=str)
+        # No default: every heading, path, ring and the AEQD centre depend on
+        # it, so a guessed location would give silently wrong answers.
+        saved_qth = self.settings.value(SETTINGS_QTH_KEY, "", type=str)
         qth_row = QHBoxLayout()
         self.home_qth_edit = QLineEdit(saved_qth)
-        self.home_qth_edit.setPlaceholderText("e.g. IO93")
-        self.home_qth_edit.textChanged.connect(self._update_beam_readout)
-        self.save_qth_btn = QPushButton("Save & Rebuild")
+        self.home_qth_edit.setPlaceholderText("Your grid (IO91wm) or lat, lon")
+        self.home_qth_edit.setToolTip(
+            "Where you are operating from. Maidenhead locator (4 or 6 chars) "
+            "or decimal degrees 'lat, lon' (e.g. 51.5074, -0.1278)."
+        )
+        self.home_qth_edit.textChanged.connect(self._on_home_qth_text_changed)
+        self.home_qth_edit.returnPressed.connect(self.save_home_qth)
+        self.save_qth_btn = QPushButton("Save && Rebuild")
         self.save_qth_btn.setToolTip("Save Home QTH and rebuild great-circle paths")
         self.save_qth_btn.clicked.connect(self.save_home_qth)
         qth_row.addWidget(self.home_qth_edit, 1)
         qth_row.addWidget(self.save_qth_btn)
+
+        self.home_qth_info = QLabel()
+        self.home_qth_info.setWordWrap(True)
 
         # Contact fields
         self.callsign_edit = QLineEdit()
@@ -258,6 +286,7 @@ class HamLoggerDockWidget(QDockWidget):
         self.comment_edit = QLineEdit()
 
         form.addRow("Home QTH:", qth_row)
+        form.addRow("", self.home_qth_info)
         form.addRow("Callsign:", self.callsign_edit)
         form.addRow("Freq (kHz):", self.freq_edit)
         form.addRow("Band:", self.band_combo)
@@ -304,6 +333,28 @@ class HamLoggerDockWidget(QDockWidget):
         map_row.addWidget(self.rings_btn)
         map_row.addWidget(self.greyline_btn)
 
+        # Background map: always something under the overlays if wanted
+        self.basemap_btn = QPushButton("Basemap")
+        self.basemap_btn.setCheckable(True)
+        self.basemap_btn.setToolTip(
+            "Show/hide a background map under the Ham Logger layers"
+        )
+        self.basemap_combo = QComboBox()
+        self.basemap_combo.addItems(BASEMAPS)
+        saved_basemap = self.settings.value(SETTINGS_BASEMAP_KEY, BASEMAP_OSM, type=str)
+        if saved_basemap in BASEMAPS:
+            self.basemap_combo.setCurrentText(saved_basemap)
+        self.basemap_combo.setToolTip(
+            "OpenStreetMap needs internet; the QGIS world map works offline."
+        )
+        if _find_role_layer("basemap") is not None:   # e.g. plugin reload
+            self.basemap_btn.setChecked(True)
+        self.basemap_btn.toggled.connect(self.toggle_basemap)
+        self.basemap_combo.currentTextChanged.connect(self._on_basemap_choice)
+        basemap_row = QHBoxLayout()
+        basemap_row.addWidget(self.basemap_btn)
+        basemap_row.addWidget(self.basemap_combo, 1)
+
         self.log_status = QLabel("Ready.")
         self.log_status.setWordWrap(True)
 
@@ -311,6 +362,7 @@ class HamLoggerDockWidget(QDockWidget):
         log_layout.addWidget(self.log_btn)
         log_layout.addLayout(adif_row)
         log_layout.addLayout(map_row)
+        log_layout.addLayout(basemap_row)
         log_layout.addWidget(self.log_status)
         log_layout.addStretch()
 
@@ -348,6 +400,8 @@ class HamLoggerDockWidget(QDockWidget):
         self.tabs.addTab(log_tab, "Quick Log")
         self.tabs.addTab(spots_tab, "Live Spots")
         self.setWidget(container)
+        self._refresh_home_qth_info()
+        self._update_beam_readout()
 
     # -----------------------------------------------------------------------
     # Layer management helpers
@@ -623,19 +677,70 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _get_home_point(self):
         qth = self.home_qth_edit.text().strip().upper()
-        coords = maidenhead_to_latlon(qth)
+        coords = parse_location(qth)
         if coords is None:
             return None
         lat, lon = coords
         return QgsPointXY(lon, lat)
 
+    def has_home_qth(self):
+        """True once a valid Home QTH has been saved to settings."""
+        return parse_location(self.settings.value(SETTINGS_QTH_KEY, "", type=str)) is not None
+
+    def _on_home_qth_text_changed(self, _text=None):
+        self._refresh_home_qth_info()
+        self._update_beam_readout()
+
+    def _refresh_home_qth_info(self):
+        """Show where the Home QTH resolves to, or a warning if it is unusable."""
+        text = self.home_qth_edit.text().strip()
+        coords = parse_location(text)
+        saved = self.settings.value(SETTINGS_QTH_KEY, "", type=str)
+        if coords is None:
+            msg = ("⚠ Home QTH not set — needed for beams, paths and rings."
+                   if not text else
+                   "⚠ Not a valid grid (e.g. IO91wm) or 'lat, lon'.")
+            self.home_qth_info.setStyleSheet("color: #C62828; font-weight: bold;")
+            self.home_qth_info.setText(msg)
+            return
+        lat, lon = coords
+        unsaved = "" if text.upper() == saved.strip().upper() else "  (not saved)"
+        self.home_qth_info.setStyleSheet("color: palette(mid);")
+        self.home_qth_info.setText(
+            f"{lat:.4f}°, {lon:.4f}°  ·  {latlon_to_maidenhead(lat, lon)}{unsaved}"
+        )
+
+    def prompt_home_qth(self):
+        """Ask for the operating location (first run). Returns True if saved."""
+        prompt = ("Where are you operating from?\n\n"
+                  "Enter your Maidenhead locator (e.g. IO91wm) or decimal\n"
+                  "latitude, longitude (e.g. 51.5074, -0.1278).\n\n"
+                  "Beam headings, great-circle paths, distance rings and the\n"
+                  "AEQD projection are all calculated from this point.")
+        text = self.home_qth_edit.text().strip()
+        while True:
+            text, ok = QInputDialog.getText(self, "Ham Logger — Home QTH", prompt,
+                                            QLineEdit.Normal, text)
+            if not ok:
+                self._refresh_home_qth_info()
+                return False
+            if parse_location(text) is not None:
+                self.home_qth_edit.setText(text.strip())
+                self.save_home_qth()
+                return self.has_home_qth()
+            prompt = ("❌ '" + text.strip() + "' is not a valid locator or lat, lon.\n\n"
+                      "Examples: IO91wm   ·   FN31   ·   51.5074, -0.1278")
+
     def save_home_qth(self):
         qth = self.home_qth_edit.text().strip().upper()
-        if maidenhead_to_latlon(qth) is None:
-            self.log_status.setText("❌ Invalid Home QTH grid square (need 4 or 6 chars).")
+        if parse_location(qth) is None:
+            self.log_status.setText(
+                "❌ Invalid Home QTH — use a 4/6-char grid (IO91wm) or 'lat, lon'."
+            )
             return
         self.settings.setValue(SETTINGS_QTH_KEY, qth)
         self.home_qth_edit.setText(qth)
+        self._refresh_home_qth_info()
         count = self.rebuild_paths()
         status_parts = [f"✔ Home QTH saved: {qth}. Rebuilt {count} great-circle paths."]
 
@@ -787,6 +892,9 @@ class HamLoggerDockWidget(QDockWidget):
 
         # Add great-circle path
         home_pt = self._get_home_point()
+        no_path_note = "" if home_pt is not None else (
+            " — no beam path drawn: set your Home QTH, then Save & Rebuild."
+        )
         if home_pt is not None:
             pf = self._make_path_feature(home_pt, target_pt, callsign, band, mode)
             if pf is not None:
@@ -795,7 +903,7 @@ class HamLoggerDockWidget(QDockWidget):
                 pl.updateExtents()
                 pl.triggerRepaint()
 
-        self.log_status.setText(f"✔ Logged {callsign} ({grid}) at {utc_now}")
+        self.log_status.setText(f"✔ Logged {callsign} ({grid}) at {utc_now}{no_path_note}")
         self.callsign_edit.clear()
         self.comment_edit.clear()
         self._update_beam_readout()
@@ -821,7 +929,10 @@ class HamLoggerDockWidget(QDockWidget):
     def _update_beam_readout(self):
         home_pt = self._get_home_point()
         target_coords = maidenhead_to_latlon(self.grid_edit.text())
-        if home_pt is None or target_coords is None:
+        if home_pt is None:
+            self.beam_label.setText("— (no Home QTH)")
+            return
+        if target_coords is None:
             self.beam_label.setText("—")
             return
         lat, lon = target_coords
@@ -945,6 +1056,8 @@ class HamLoggerDockWidget(QDockWidget):
             f"✔ Imported {len(new_feats)} QSOs "
             f"({duplicates} duplicates skipped, "
             f"{skipped} skipped — missing callsign or grid)."
+            + ("" if self._get_home_point() is not None else
+               " No beam paths drawn: set your Home QTH, then Save & Rebuild.")
         )
 
     def export_adif(self):
@@ -985,7 +1098,7 @@ class HamLoggerDockWidget(QDockWidget):
         project = QgsProject.instance()
         if enabled:
             qth = self.home_qth_edit.text().strip().upper()
-            coords = maidenhead_to_latlon(qth)
+            coords = parse_location(qth)
             if coords is None:
                 self.log_status.setText("❌ Set a valid Home QTH before enabling AEQD.")
                 self.aeqd_btn.blockSignals(True)
@@ -1076,7 +1189,7 @@ class HamLoggerDockWidget(QDockWidget):
     def toggle_distance_rings(self, enabled):
         if enabled:
             qth = self.home_qth_edit.text().strip().upper()
-            if maidenhead_to_latlon(qth) is None:
+            if parse_location(qth) is None:
                 self.log_status.setText(
                     "❌ Set a valid Home QTH before showing distance rings."
                 )
@@ -1448,7 +1561,8 @@ class HamLoggerDockWidget(QDockWidget):
         """New/opened project: drop stale layer refs and reset map toggles."""
         try:
             self.sun_timer.stop()
-            for btn in (self.aeqd_btn, self.rings_btn, self.greyline_btn):
+            for btn in (self.aeqd_btn, self.rings_btn, self.greyline_btn,
+                        self.basemap_btn):
                 btn.blockSignals(True)
                 btn.setChecked(False)
                 btn.blockSignals(False)
@@ -1459,6 +1573,81 @@ class HamLoggerDockWidget(QDockWidget):
         self.qso_layer = self.paths_layer = self.spots_layer = None
         self.rings_layer = self.highlight_layer = None
         self.night_layer = self.sun_layer = None
+
+    # -----------------------------------------------------------------------
+    # Background map (basemap)
+    # -----------------------------------------------------------------------
+
+    def _make_basemap_layer(self, choice):
+        if choice == BASEMAP_WORLD:
+            path = os.path.join(QgsApplication.pkgDataPath(), "resources", "data",
+                                "world_map.gpkg")
+            layer = QgsVectorLayer(f"{path}|layername=countries",
+                                   "Basemap — QGIS world map", "ogr")
+            if layer.isValid():
+                layer.renderer().setSymbol(QgsFillSymbol.createSimple({
+                    "color": "#EFEBE0", "outline_color": "#9E9E9E",
+                    "outline_width": "0.2",
+                }))
+            return layer
+        layer = QgsRasterLayer(OSM_XYZ_URI,
+                               "Basemap — OpenStreetMap (© OSM contributors)", "wms")
+        return layer
+
+    def _remove_basemap_layers(self):
+        project = QgsProject.instance()
+        ids = [l.id() for l in project.mapLayers().values()
+               if l.customProperty(ROLE_PROPERTY) == "basemap"]
+        if ids:
+            self._removing_basemap = True
+            try:
+                project.removeMapLayers(ids)
+            finally:
+                self._removing_basemap = False
+
+    def _set_basemap_btn(self, checked):
+        self.basemap_btn.blockSignals(True)
+        self.basemap_btn.setChecked(checked)
+        self.basemap_btn.blockSignals(False)
+
+    def toggle_basemap(self, enabled):
+        if not enabled:
+            self._remove_basemap_layers()
+            self.log_status.setText("Basemap off.")
+            return
+        choice = self.basemap_combo.currentText()
+        existing = _find_role_layer("basemap")
+        if existing is not None and existing.customProperty("ham_logger/basemap") == choice:
+            return
+        self._remove_basemap_layers()
+        layer = self._make_basemap_layer(choice)
+        if layer is None or not layer.isValid():
+            self._set_basemap_btn(False)
+            self.log_status.setText(f"❌ Could not load basemap: {choice}.")
+            return
+        layer.setCustomProperty(ROLE_PROPERTY, "basemap")
+        layer.setCustomProperty("ham_logger/basemap", choice)
+        project = QgsProject.instance()
+        project.addMapLayer(layer, False)
+        project.layerTreeRoot().addLayer(layer)   # bottom of the layer list
+        msg = f"✔ Basemap on: {choice}."
+        if choice == BASEMAP_OSM:
+            msg += " Needs internet — switch to the offline world map if tiles don't appear."
+        self.log_status.setText(msg)
+
+    def _on_basemap_choice(self, choice):
+        self.settings.setValue(SETTINGS_BASEMAP_KEY, choice)
+        if self.basemap_btn.isChecked():
+            self.toggle_basemap(True)
+
+    def _on_layers_removed(self, _ids):
+        if getattr(self, "_removing_basemap", False):
+            return
+        try:
+            if self.basemap_btn.isChecked() and _find_role_layer("basemap") is None:
+                self._set_basemap_btn(False)
+        except RuntimeError:   # widget already destroyed
+            pass
 
     def toggle_greyline(self, enabled):
         root = QgsProject.instance().layerTreeRoot()
@@ -1495,6 +1684,10 @@ class HamLoggerDockWidget(QDockWidget):
         self.reply_timer.stop()
         try:
             QgsProject.instance().cleared.disconnect(self._on_project_cleared)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            QgsProject.instance().layersRemoved.disconnect(self._on_layers_removed)
         except (TypeError, RuntimeError):
             pass
         reply = self._active_reply

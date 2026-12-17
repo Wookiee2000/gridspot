@@ -75,6 +75,40 @@ def maidenhead_to_latlon(grid):
         return None
 
 
+def latlon_to_maidenhead(lat, lon):
+    """Return the 6-character Maidenhead locator containing (lat, lon)."""
+    lat = min(max(float(lat) + 90.0, 0.0), 179.999999)
+    lon = min(max(float(lon) + 180.0, 0.0), 359.999999)
+    return (
+        chr(ord("A") + int(lon // 20)) + chr(ord("A") + int(lat // 10))
+        + str(int((lon % 20) // 2)) + str(int(lat % 10))
+        + chr(ord("a") + int((lon % 2) * 12)) + chr(ord("a") + int((lat % 1) * 24))
+    )
+
+
+_LATLON_RE = re.compile(r"^\s*([-+]?\d+(?:\.\d+)?)\s*[,;\s]\s*([-+]?\d+(?:\.\d+)?)\s*$")
+
+
+def parse_location(text):
+    """
+    Parse a Home QTH entry: either a Maidenhead locator ("IO93", "IO91wm")
+    or decimal degrees "lat, lon" ("51.5074, -0.1278").
+    Returns (lat, lon) or None if the text is neither.
+    """
+    if not text:
+        return None
+    coords = maidenhead_to_latlon(text)
+    if coords is not None:
+        return coords
+    m = _LATLON_RE.match(str(text))
+    if not m:
+        return None
+    lat, lon = float(m.group(1)), float(m.group(2))
+    if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+        return (lat, lon)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # ADIF parser
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtWidgets import QAction
 from .dock_widget import HamLoggerDockWidget
 
@@ -22,6 +22,13 @@ class HamLoggerPlugin:
             self.dock_widget.visibilityChanged.connect(self._on_visibility_changed)
             self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock_widget)
         self.dock_widget.setVisible(checked)
+        # First run: ask where the operator is, once the dock is on screen.
+        if checked and not self.dock_widget.has_home_qth():
+            QTimer.singleShot(0, self._prompt_home_qth)
+
+    def _prompt_home_qth(self):
+        if self.dock_widget is not None and not self.dock_widget.has_home_qth():
+            self.dock_widget.prompt_home_qth()
 
     def _on_visibility_changed(self, visible):
         if self.action is not None:
