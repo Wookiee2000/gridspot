@@ -2,7 +2,7 @@
 name=Ham Logger
 qgisMinimumVersion=3.22
 description=Amateur radio QSO contact logger and live spots viewer with great-circle paths, grey line, and beam headings.
-version=0.2.0
+version=0.2.1
 author=Your Name
 email=you@example.com
 about=Log amateur radio contacts to a local GeoPackage, import/export ADIF, draw great-circle paths from your Home QTH, view POTA live spots with SP/LP beam headings, toggle Azimuthal Equidistant projection, overlay geodesic distance rings, and display the solar grey line — all from a single QGIS dock widget.

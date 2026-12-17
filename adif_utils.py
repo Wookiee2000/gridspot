@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 _TAG_RE = re.compile(r"<([A-Za-z0-9_]+):(\d+)(?::[A-Za-z])?>")
 _EOH_RE = re.compile(r"<eoh>", re.IGNORECASE)
 _EOR_RE = re.compile(r"<eor>", re.IGNORECASE)
+_GRID_RE = re.compile(r"^[A-R]{2}[0-9]{2}(?:[A-X]{2}(?:[0-9]{2})?)?$")
 
 # ---------------------------------------------------------------------------
 # Ham band frequency ranges (kHz)
@@ -56,8 +57,10 @@ def maidenhead_to_latlon(grid):
     """
     if not grid:
         return None
-    g = grid.strip().upper()
-    if len(g) < 4:
+    g = str(grid).strip().upper()
+    # Field A-R, square 0-9, optional sub-square A-X (and optional extended
+    # 0-9 pair, accepted but ignored).  Rejects 5/7-char and out-of-range input.
+    if not _GRID_RE.match(g):
         return None
     try:
         lon = (ord(g[0]) - ord("A")) * 20 - 180 + int(g[2]) * 2

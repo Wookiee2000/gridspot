@@ -100,6 +100,17 @@ BAND_COLORS = {
 }
 
 
+def _layer_alive(layer):
+    """True if *layer* exists, is valid and its C++ object was not deleted
+    (e.g. the user removed it from the Layers panel)."""
+    if layer is None:
+        return False
+    try:
+        return layer.isValid() and QgsProject.instance().mapLayer(layer.id()) is not None
+    except RuntimeError:
+        return False
+
+
 # ===========================================================================
 # Main dock widget
 # ===========================================================================
@@ -303,7 +314,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _ensure_qso_layer(self):
         """Return the persistent GeoPackage QSO log layer, creating it if needed."""
-        if self.qso_layer is not None and self.qso_layer.isValid():
+        if _layer_alive(self.qso_layer):
             return self.qso_layer
 
         gpkg_path = os.path.join(
@@ -340,7 +351,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _ensure_paths_layer(self):
         """Return the in-memory great-circle QSO paths layer, creating it if needed."""
-        if self.paths_layer is not None and self.paths_layer.isValid():
+        if _layer_alive(self.paths_layer):
             return self.paths_layer
 
         layer = QgsVectorLayer("MultiLineString?crs=EPSG:4326", "QSO Paths", "memory")
@@ -359,7 +370,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _ensure_spots_layer(self):
         """Return the in-memory live spots layer, creating it if needed."""
-        if self.spots_layer is not None and self.spots_layer.isValid():
+        if _layer_alive(self.spots_layer):
             return self.spots_layer
 
         layer = QgsVectorLayer("Point?crs=EPSG:4326", "Live Spots", "memory")
@@ -383,7 +394,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _ensure_rings_layer(self):
         """Return the in-memory distance rings layer, creating it if needed."""
-        if self.rings_layer is not None and self.rings_layer.isValid():
+        if _layer_alive(self.rings_layer):
             return self.rings_layer
 
         layer = QgsVectorLayer(
@@ -427,7 +438,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _ensure_highlight_layer(self):
         """Return the in-memory highlight beam layer, creating it if needed."""
-        if self.highlight_layer is not None and self.highlight_layer.isValid():
+        if _layer_alive(self.highlight_layer):
             return self.highlight_layer
 
         layer = QgsVectorLayer(
@@ -475,7 +486,7 @@ class HamLoggerDockWidget(QDockWidget):
         """Create the night hemisphere polygon + subsolar point layers if needed."""
         project = QgsProject.instance()
 
-        if self.night_layer is None or not self.night_layer.isValid():
+        if not _layer_alive(self.night_layer):
             layer = QgsVectorLayer(
                 "Polygon?crs=EPSG:4326", "Grey Line (Night)", "memory"
             )
@@ -493,7 +504,7 @@ class HamLoggerDockWidget(QDockWidget):
             project.addMapLayer(layer)
             self.night_layer = layer
 
-        if self.sun_layer is None or not self.sun_layer.isValid():
+        if not _layer_alive(self.sun_layer):
             layer = QgsVectorLayer("Point?crs=EPSG:4326", "Sun Position", "memory")
             pr = layer.dataProvider()
             pr.addAttributes([
@@ -631,6 +642,20 @@ class HamLoggerDockWidget(QDockWidget):
     # Quick Log
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _new_qso_feature(layer, point, values):
+        """Build a QSO feature, assigning attributes by field name.
+
+        GeoPackage layers expose an extra leading "fid" field, so positional
+        setAttributes() would shift every value by one column.
+        """
+        feat = QgsFeature(layer.fields())
+        feat.setGeometry(QgsGeometry.fromPointXY(point))
+        for name, value in values.items():
+            if layer.fields().indexOf(name) >= 0:
+                feat.setAttribute(name, value)
+        return feat
+
     def log_qso(self):
         callsign = self.callsign_edit.text().strip().upper()
         grid = self.grid_edit.text().strip().upper()
@@ -654,19 +679,17 @@ class HamLoggerDockWidget(QDockWidget):
         mode = self.mode_combo.currentText()
         utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        feat = QgsFeature(layer.fields())
-        feat.setGeometry(QgsGeometry.fromPointXY(target_pt))
-        feat.setAttributes([
-            callsign,
-            utc_now,
-            self.freq_edit.text().strip(),
-            band,
-            mode,
-            self.rst_sent_edit.text().strip(),
-            self.rst_rcvd_edit.text().strip(),
-            grid,
-            self.comment_edit.text().strip(),
-        ])
+        feat = self._new_qso_feature(layer, target_pt, {
+            "callsign":     callsign,
+            "utc_datetime": utc_now,
+            "freq_khz":     self.freq_edit.text().strip(),
+            "band":         band,
+            "mode":         mode,
+            "rst_sent":     self.rst_sent_edit.text().strip(),
+            "rst_rcvd":     self.rst_rcvd_edit.text().strip(),
+            "grid":         grid,
+            "comment":      self.comment_edit.text().strip(),
+        })
         layer.dataProvider().addFeature(feat)
         layer.updateExtents()
         layer.triggerRepaint()
@@ -763,18 +786,24 @@ class HamLoggerDockWidget(QDockWidget):
                 except ValueError:
                     freq_khz = freq_mhz
 
+            # ADIF band values are case-insensitive ("20M"); normalise to the
+            # lowercase labels used by the symbology, or derive from FREQ.
+            band = rec.get("BAND", "").strip().lower()
+            if not band and freq_khz:
+                band = freq_khz_to_band(freq_khz)
+
             lat, lon = coords
-            feat = QgsFeature(layer.fields())
-            feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(lon, lat)))
-            feat.setAttributes([
-                call, utc_dt, freq_khz,
-                rec.get("BAND", ""),
-                rec.get("MODE", ""),
-                rec.get("RST_SENT", ""),
-                rec.get("RST_RCVD", ""),
-                grid,
-                rec.get("COMMENT", ""),
-            ])
+            feat = self._new_qso_feature(layer, QgsPointXY(lon, lat), {
+                "callsign":     call,
+                "utc_datetime": utc_dt,
+                "freq_khz":     freq_khz,
+                "band":         band,
+                "mode":         rec.get("MODE", "").upper(),
+                "rst_sent":     rec.get("RST_SENT", ""),
+                "rst_rcvd":     rec.get("RST_RCVD", ""),
+                "grid":         grid,
+                "comment":      rec.get("COMMENT", ""),
+            })
             new_feats.append(feat)
 
         if new_feats:
@@ -941,7 +970,7 @@ class HamLoggerDockWidget(QDockWidget):
                 f"✔ Showing {count} geodesic distance rings from {qth}."
             )
         else:
-            if self.rings_layer is not None and self.rings_layer.isValid():
+            if _layer_alive(self.rings_layer):
                 root = QgsProject.instance().layerTreeRoot()
                 node = root.findLayer(self.rings_layer.id())
                 if node:
@@ -954,7 +983,7 @@ class HamLoggerDockWidget(QDockWidget):
     # -----------------------------------------------------------------------
 
     def _clear_highlight_beam(self):
-        if self.highlight_layer is not None and self.highlight_layer.isValid():
+        if _layer_alive(self.highlight_layer):
             self.highlight_layer.dataProvider().truncate()
             self.highlight_layer.triggerRepaint()
 
@@ -1233,7 +1262,7 @@ class HamLoggerDockWidget(QDockWidget):
         if enabled:
             sub_lat, sub_lon, utc_str = self.update_greyline()
             for lyr in (self.night_layer, self.sun_layer):
-                if lyr is not None and lyr.isValid():
+                if _layer_alive(lyr):
                     node = root.findLayer(lyr.id())
                     if node is not None:
                         node.setItemVisibilityChecked(True)
@@ -1245,7 +1274,7 @@ class HamLoggerDockWidget(QDockWidget):
         else:
             self.sun_timer.stop()
             for lyr in (self.night_layer, self.sun_layer):
-                if lyr is not None and lyr.isValid():
+                if _layer_alive(lyr):
                     node = root.findLayer(lyr.id())
                     if node is not None:
                         node.setItemVisibilityChecked(False)
@@ -1260,7 +1289,14 @@ class HamLoggerDockWidget(QDockWidget):
         """Stop timers and abort any in-flight network request."""
         self.refresh_timer.stop()
         self.sun_timer.stop()
-        if self._active_reply is not None:
-            self._active_reply.abort()
-            self._active_reply.deleteLater()
+        reply = self._active_reply
+        if reply is not None:
+            # abort() emits finished() synchronously, which re-enters
+            # _on_spots_reply; detach first so that handler ignores it.
             self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_spots_reply)
+            except (TypeError, RuntimeError):
+                pass
+            reply.abort()
+            reply.deleteLater()
