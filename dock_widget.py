@@ -30,12 +30,17 @@ import os
 import time
 from datetime import datetime, timezone
 
-from qgis.PyQt.QtCore import QEvent, Qt, QTimer, QUrl, QUrlQuery, QVariant
+from qgis.PyQt.QtCore import (
+    QAbstractTableModel, QDateTime, QEvent, QModelIndex, Qt, QTimer, QUrl,
+    QUrlQuery, QVariant,
+)
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 from qgis.PyQt.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDockWidget,
     QFileDialog,
     QFormLayout,
@@ -45,8 +50,10 @@ from qgis.PyQt.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -92,6 +99,7 @@ from .adif_utils import (
     parse_adif, parse_location,
 )
 from . import spot_sources as ss
+from . import log_utils as lu
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -129,7 +137,15 @@ ROLE_PROPERTY = "ham_logger/role"   # custom layer property used to re-find our 
 SPOTS_TIMEOUT_MS = 20_000           # abort hung spot requests after 20 s
 DISTANCE_RINGS_KM = [1000, 2500, 5000, 10000, 15000]
 SPOT_COLUMNS = ["Callsign", "Freq", "Mode", "Grid", "SP°", "LP°", "Dist(km)",
-                "Source", "Ref"]
+                "Source", "Ref", "Worked"]
+SPOT_WORKED_COL = 9
+SETTINGS_CONTEST_ON_KEY = "ham_logger/contest_on"
+SETTINGS_CONTEST_START_KEY = "ham_logger/contest_start"
+SETTINGS_CONTEST_RULE_KEY = "ham_logger/contest_rule"
+WORKED_DEBOUNCE_MS = 250    # pause after typing before the look-up runs
+LOG_SEARCH_DEBOUNCE_MS = 200
+LOG_ALL_BANDS = "All bands"
+LOG_ALL_MODES = "All modes"
 SPOT_EXTRA_FIELDS = [("ref", QVariant.String), ("ref_name", QVariant.String),
                      ("comment", QVariant.String), ("spotter", QVariant.String),
                      ("spot_time", QVariant.String), ("loc_approx", QVariant.Bool)]
@@ -566,6 +582,149 @@ class SpotPickTool(QgsMapTool):
             self._callback(event.pos())
 
 
+# ---------------------------------------------------------------------------
+# Log tab: QSO table model (one model over plain tuples, no widget per row)
+# ---------------------------------------------------------------------------
+
+# (header, QsoRecord field / sort key)
+LOG_COLUMNS = [
+    ("UTC", "utc"), ("Callsign", "call"), ("Band", "band"), ("Mode", "mode"),
+    ("Freq (kHz)", "freq"), ("Sent", "rst_sent"), ("Rcvd", "rst_rcvd"),
+    ("Grid", "grid"), ("Comment", "comment"),
+]
+DUPE_ROW_COLOUR = QColor("#FFCDD2")
+SPOT_WORKED_TEXT = {lu.SPOT_NEW: "New", lu.SPOT_NEW_BAND: "New band",
+                    lu.SPOT_WORKED: "Worked"}
+SPOT_WORKED_COLOUR = {lu.SPOT_NEW: QColor("#C8E6C9"), lu.SPOT_NEW_BAND: QColor("#FFE0B2"),
+                      lu.SPOT_WORKED: None}
+
+
+def read_qso_records(gpkg_path, layer_name="qso_log"):
+    """Every QSO in the GeoPackage as lu.QsoRecord tuples (read-only OGR
+    connection: fast on large logs and never adds a layer to the project).
+    Returns [] if the file does not exist yet."""
+    if not gpkg_path or not os.path.exists(gpkg_path):
+        return []
+    from osgeo import gdal, ogr
+    names = ("callsign", "utc_datetime", "band", "mode", "freq_khz",
+             "rst_sent", "rst_rcvd", "grid", "comment")
+    out = []
+    with gdal.ExceptionMgr(useExceptions=True), ogr.ExceptionMgr(useExceptions=True):
+        ds = gdal.OpenEx(gpkg_path, gdal.OF_VECTOR)
+        try:
+            lyr = ds.GetLayerByName(layer_name)
+            if lyr is None:
+                return []
+            defn = lyr.GetLayerDefn()
+            have = {defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())}
+            idx = [defn.GetFieldIndex(n) if n in have else -1 for n in names]
+            lyr.ResetReading()
+            for f in lyr:
+                v = [(f.GetFieldAsString(i) if i >= 0 and f.IsFieldSetAndNotNull(i) else "")
+                     for i in idx]
+                g = f.GetGeometryRef()
+                lon = lat = None
+                if g is not None and not g.IsEmpty():
+                    lon, lat = g.GetX(), g.GetY()
+                out.append(lu.QsoRecord(f.GetFID(), v[1], lu.normalise_call(v[0]),
+                                        v[2], v[3], v[4], v[5], v[6], v[7], v[8],
+                                        lon, lat))
+        finally:
+            ds = None
+    return out
+
+
+class QsoTableModel(QAbstractTableModel):
+    """Read-only table of QSOs.  Sorting and filtering are done on Python
+    lists of row indices (log_utils), so a 50,000-QSO log filters in
+    milliseconds; the view only asks for the rows it shows."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.records = []
+        self._order = []           # all row indices in the current sort order
+        self.visible = []          # filtered subset of _order
+        self.sort_column, self.sort_order = 0, Qt.DescendingOrder
+        self.filters = ("", "", "", None)   # text, band, mode, only-fids
+        self.dupes = set()          # fids shaded as contest dupes
+
+    # -- data ------------------------------------------------------------
+    def set_records(self, records, dupes=()):
+        self.beginResetModel()
+        self.records = list(records)
+        self.dupes = set(dupes)
+        self._resort()
+        self._refilter()
+        self.endResetModel()
+
+    def set_dupes(self, dupes):
+        self.dupes = set(dupes)
+        if self.filters[3] is not None:
+            self.set_filter(*self.filters[:3], only=self.dupes)
+        elif self.visible:
+            self.dataChanged.emit(self.index(0, 0),
+                                  self.index(len(self.visible) - 1, len(LOG_COLUMNS) - 1))
+
+    def set_filter(self, text="", band="", mode="", only=None):
+        self.beginResetModel()
+        self.filters = (text, band, mode, only)
+        self._refilter()
+        self.endResetModel()
+
+    def record_at(self, row):
+        if 0 <= row < len(self.visible):
+            return self.records[self.visible[row]]
+        return None
+
+    def row_of_fid(self, fid):
+        for row, i in enumerate(self.visible):
+            if self.records[i].fid == fid:
+                return row
+        return -1
+
+    def _resort(self):
+        field = LOG_COLUMNS[self.sort_column][1]
+        self._order = lu.sort_rows(self.records, field,
+                                   descending=self.sort_order == Qt.DescendingOrder)
+
+    def _refilter(self):
+        text, band, mode, only = self.filters
+        self.visible = lu.filter_rows(self.records, self._order, text, band, mode, only)
+
+    # -- Qt model API ------------------------------------------------------
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.visible)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(LOG_COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return LOG_COLUMNS[section][0]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        rec = self.records[self.visible[index.row()]]
+        if role == Qt.DisplayRole:
+            field = LOG_COLUMNS[index.column()][1]
+            value = getattr(rec, field)
+            return lu.format_utc(value) if field == "utc" else value
+        if role == Qt.BackgroundRole and rec.fid in self.dupes:
+            return DUPE_ROW_COLOUR
+        if role == Qt.ToolTipRole and rec.fid in self.dupes:
+            return "Contest dupe under the current rule"
+        return None
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        self.layoutAboutToBeChanged.emit()
+        self.sort_column, self.sort_order = column, order
+        self._resort()
+        self._refilter()
+        self.layoutChanged.emit()
+
+
 # ===========================================================================
 # Main dock widget
 # ===========================================================================
@@ -640,6 +799,23 @@ class HamLoggerDockWidget(QDockWidget):
         self.sun_timer.setInterval(60_000)
         self.sun_timer.timeout.connect(self._on_sun_timer)
 
+        # Log tab / worked-before / contest dupes.  The log is read lazily
+        # (first look-up) and re-read when it changes (_mark_log_changed).
+        self._log_index = None            # lu.LogIndex, None = needs reading
+        self._log_layer_hooked = None     # QSO layer whose edit signals we follow
+        self.worked_timer = QTimer(self)
+        self.worked_timer.setSingleShot(True)
+        self.worked_timer.setInterval(WORKED_DEBOUNCE_MS)
+        self.worked_timer.timeout.connect(self.update_worked_indicator)
+        self.log_search_timer = QTimer(self)
+        self.log_search_timer.setSingleShot(True)
+        self.log_search_timer.setInterval(LOG_SEARCH_DEBOUNCE_MS)
+        self.log_search_timer.timeout.connect(self.apply_log_filter)
+        self.log_reload_timer = QTimer(self)    # edits made in the attribute table
+        self.log_reload_timer.setSingleShot(True)
+        self.log_reload_timer.setInterval(300)
+        self.log_reload_timer.timeout.connect(self.refresh_log)
+
         self._build_ui()
 
         # New / opened project: our layer references and toggle states are stale
@@ -706,6 +882,20 @@ class HamLoggerDockWidget(QDockWidget):
         # Contact fields
         self.callsign_edit = QLineEdit()
         self.callsign_edit.setPlaceholderText("e.g. G0ABC")
+        self.callsign_edit.textChanged.connect(lambda _t: self.worked_timer.start())
+
+        # Worked-before indicator and contest DUPE warning (under the callsign)
+        self.worked_label = QLabel("")
+        self.worked_label.setWordWrap(True)
+        self.worked_label.setToolTip(
+            "Earlier QSOs with this station (portable /P, /M and prefixes such as "
+            "F/ count as the same call)."
+        )
+        self.dupe_label = QLabel("")
+        self.dupe_label.setWordWrap(True)
+        self.dupe_label.setStyleSheet(
+            "color: white; background: #C62828; font-weight: bold; padding: 2px;")
+        self.dupe_label.setVisible(False)
 
         self.freq_edit = QLineEdit()
         self.freq_edit.setPlaceholderText("e.g. 14074")
@@ -734,6 +924,8 @@ class HamLoggerDockWidget(QDockWidget):
         form.addRow("Home QTH:", qth_row)
         form.addRow("", self.home_qth_info)
         form.addRow("Callsign:", self.callsign_edit)
+        form.addRow("", self.worked_label)
+        form.addRow("", self.dupe_label)
         form.addRow("Freq (kHz):", self.freq_edit)
         form.addRow("Band:", self.band_combo)
         form.addRow("Mode:", self.mode_combo)
@@ -883,9 +1075,129 @@ class HamLoggerDockWidget(QDockWidget):
 
         self.tabs.addTab(log_tab, "Quick Log")
         self.tabs.addTab(spots_tab, "Live Spots")
+        self.tabs.addTab(self._build_log_tab(), "Log")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        # Band/mode changes alter the worked-before slot and the dupe check
+        self.band_combo.currentTextChanged.connect(lambda _t: self.worked_timer.start())
+        self.mode_combo.currentTextChanged.connect(lambda _t: self.worked_timer.start())
         self.setWidget(container)
         self._refresh_home_qth_info()
         self._update_beam_readout()
+
+    def _build_log_tab(self):
+        """Tab 3: searchable QSO table plus contest-mode settings."""
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(4, 4, 4, 4)
+
+        # Contest mode
+        self.contest_check = QCheckBox("Contest mode (warn about dupes)")
+        self.contest_check.setToolTip(
+            "Warn in Quick Log when the callsign is a dupe under the rule below, "
+            "counting QSOs since the contest start."
+        )
+        self.contest_start_edit = QDateTimeEdit()
+        self.contest_start_edit.setTimeSpec(Qt.UTC)
+        self.contest_start_edit.setDisplayFormat("yyyy-MM-dd HH:mm 'UTC'")
+        self.contest_start_edit.setCalendarPopup(True)
+        self.contest_start_edit.setToolTip("Contest start (UTC). QSOs before it are ignored.")
+        self.contest_now_btn = QPushButton("Now")
+        self.contest_now_btn.setToolTip("Set the contest start to the current UTC time")
+        self.contest_rule_combo = QComboBox()
+        for key, label in lu.DUPE_RULES:
+            self.contest_rule_combo.addItem(label, key)
+        self.contest_rule_combo.setToolTip(
+            "Callsigns are compared exactly as logged: G4ABC/P is not a dupe of G4ABC."
+        )
+        start_text = self.settings.value(SETTINGS_CONTEST_START_KEY, "", type=str)
+        start = QDateTime.fromString(start_text, Qt.ISODate)
+        start.setTimeSpec(Qt.UTC)
+        self.contest_start_edit.setDateTime(
+            start if start.isValid() else QDateTime.currentDateTimeUtc())
+        rule = self.settings.value(SETTINGS_CONTEST_RULE_KEY, lu.RULE_BAND, type=str)
+        if rule in lu.DUPE_RULE_KEYS:
+            self.contest_rule_combo.setCurrentIndex(lu.DUPE_RULE_KEYS.index(rule))
+        self.contest_check.setChecked(
+            self.settings.value(SETTINGS_CONTEST_ON_KEY, False, type=bool))
+
+        contest_form = QFormLayout()
+        contest_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        start_row = QHBoxLayout()
+        start_row.addWidget(self.contest_start_edit, 1)
+        start_row.addWidget(self.contest_now_btn)
+        contest_form.addRow(self.contest_check)
+        contest_form.addRow("Start:", start_row)
+        contest_form.addRow("Dupe rule:", self.contest_rule_combo)
+
+        # Search and filters
+        self.log_search_edit = QLineEdit()
+        self.log_search_edit.setPlaceholderText("Search callsign (G4ABC, G4*, */P)")
+        self.log_search_edit.setClearButtonEnabled(True)
+        self.log_search_edit.textChanged.connect(lambda _t: self.log_search_timer.start())
+        self.log_search_edit.returnPressed.connect(self.apply_log_filter)
+        self.log_band_combo = QComboBox()
+        self.log_band_combo.addItems([LOG_ALL_BANDS] + BANDS)
+        self.log_band_combo.currentTextChanged.connect(lambda _t: self.apply_log_filter())
+        self.log_mode_combo = QComboBox()
+        self.log_mode_combo.addItems([LOG_ALL_MODES] + MODES)
+        self.log_mode_combo.currentTextChanged.connect(lambda _t: self.apply_log_filter())
+        self.log_dupes_check = QCheckBox("Show dupes only")
+        self.log_dupes_check.setToolTip(
+            "Contest mode: list only the dupes since the contest start "
+            "(dupes are shaded red in the table)")
+        self.log_dupes_check.toggled.connect(lambda _c: self.apply_log_filter())
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(self.log_band_combo)
+        filter_row.addWidget(self.log_mode_combo)
+        filter_row.addWidget(self.log_dupes_check)
+
+        self.log_model = QsoTableModel(self)
+        self.log_view = QTableView()
+        self.log_view.setModel(self.log_model)
+        self.log_view.setSortingEnabled(True)
+        self.log_view.horizontalHeader().setSortIndicator(0, Qt.DescendingOrder)
+        self.log_view.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.log_view.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.log_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.log_view.setAlternatingRowColors(True)
+        vh = self.log_view.verticalHeader()
+        vh.setVisible(False)
+        vh.setSectionResizeMode(QHeaderView.Fixed)   # no per-row height measuring
+        vh.setDefaultSectionSize(self.fontMetrics().height() + 6)
+        hh = self.log_view.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        hh.setStretchLastSection(True)
+        # Widths from the font, not the data (no measuring 50,000 rows)
+        fm = self.log_view.fontMetrics()
+        samples = ("2026-12-18 14:48Z", "F/G4ABC/P", "160m", "RTTY", "14074.0",
+                   "-10", "-10", "IO91wm")
+        for col, sample in enumerate(samples):
+            header = LOG_COLUMNS[col][0]
+            width = max(fm.horizontalAdvance(sample), fm.horizontalAdvance(header) + 14)
+            hh.resizeSection(col, width + 14)
+        self.log_view.selectionModel().currentRowChanged.connect(self._on_log_row_changed)
+
+        self.log_count_label = QLabel("0 of 0 QSOs")
+        self.refresh_log_btn = QPushButton("Reload")
+        self.refresh_log_btn.setToolTip("Re-read the QSO log from the GeoPackage")
+        self.refresh_log_btn.clicked.connect(lambda: self.refresh_log())
+        count_row = QHBoxLayout()
+        count_row.addWidget(self.log_count_label, 1)
+        count_row.addWidget(self.refresh_log_btn)
+
+        lay.addLayout(contest_form)
+        lay.addWidget(self.log_search_edit)
+        lay.addLayout(filter_row)
+        lay.addLayout(count_row)
+        lay.addWidget(self.log_view, 1)
+
+        # connect after the saved values are in place (no spurious saves)
+        self.contest_check.toggled.connect(self._on_contest_toggled)
+        self.contest_start_edit.dateTimeChanged.connect(self._on_contest_settings_changed)
+        self.contest_rule_combo.currentIndexChanged.connect(self._on_contest_settings_changed)
+        self.contest_now_btn.clicked.connect(self._set_contest_start_now)
+        self._update_contest_widgets()
+        return tab
 
     # -----------------------------------------------------------------------
     # Layer management helpers
@@ -1420,6 +1732,14 @@ class HamLoggerDockWidget(QDockWidget):
         target_pt = QgsPointXY(lon, lat)
         band = self.band_combo.currentText()
         mode = self.mode_combo.currentText()
+
+        # Contest mode: a dupe is logged only if the operator says so
+        dupe = self.find_dupe(callsign, band, mode)
+        if dupe is not None and not self._confirm_dupe(callsign, dupe):
+            self.log_status.setText(f"Not logged: {callsign} is a dupe "
+                                    f"(worked at {lu.format_utc(dupe.utc)}).")
+            return
+
         utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         feat = self._new_qso_feature(layer, target_pt, {
@@ -1442,6 +1762,10 @@ class HamLoggerDockWidget(QDockWidget):
             return
         layer.updateExtents()
         layer.triggerRepaint()
+        self._add_logged_record(lu.QsoRecord(
+            feat.id(), utc_now, callsign, band, mode, self.freq_edit.text().strip(),
+            self.rst_sent_edit.text().strip(), self.rst_rcvd_edit.text().strip(),
+            grid, self.comment_edit.text().strip(), lon, lat))
 
         # Add great-circle path
         home_pt = self._get_home_point()
@@ -1456,10 +1780,251 @@ class HamLoggerDockWidget(QDockWidget):
                 pl.updateExtents()
                 pl.triggerRepaint()
 
-        self.log_status.setText(f"✔ Logged {callsign} ({grid}) at {utc_now}{no_path_note}")
+        dupe_note = " (dupe, logged anyway)" if dupe is not None else ""
+        self.log_status.setText(
+            f"✔ Logged {callsign} ({grid}) at {utc_now}{dupe_note}{no_path_note}")
         self.callsign_edit.clear()
         self.comment_edit.clear()
         self._update_beam_readout()
+
+    # -----------------------------------------------------------------------
+    # Log tab, worked-before and contest dupes
+    # -----------------------------------------------------------------------
+
+    def _qso_gpkg_source(self):
+        """(gpkg path, layer name) of the QSO log, without creating it."""
+        layer = self.qso_layer if _layer_alive(self.qso_layer) else _find_role_layer("qso_log")
+        if layer is not None:
+            parts = QgsProviderRegistry.instance().decodeUri("ogr", layer.source())
+            if parts.get("path"):
+                return parts["path"], parts.get("layerName") or "qso_log"
+        return (os.path.join(QgsApplication.qgisSettingsDirPath(), "ham_logger_qsos.gpkg"),
+                "qso_log")
+
+    def _hook_log_layer(self):
+        """Follow edits made to the QSO layer outside the dock (attribute
+        table edits/deletes, layer reloads) so the Log tab stays current."""
+        layer = self.qso_layer if _layer_alive(self.qso_layer) else _find_role_layer("qso_log")
+        if layer is None or layer is self._log_layer_hooked:
+            return
+        self._unhook_log_layer()
+        layer.afterCommitChanges.connect(self.log_reload_timer.start)
+        layer.dataChanged.connect(self.log_reload_timer.start)
+        self._log_layer_hooked = layer
+
+    def _unhook_log_layer(self):
+        layer, self._log_layer_hooked = self._log_layer_hooked, None
+        if layer is None:
+            return
+        for sig in ("afterCommitChanges", "dataChanged"):
+            try:
+                getattr(layer, sig).disconnect(self.log_reload_timer.start)
+            except (TypeError, RuntimeError):
+                pass
+
+    def log_index(self):
+        """The worked-before index (reads the log the first time)."""
+        if self._log_index is None:
+            self.refresh_log()
+        return self._log_index
+
+    def refresh_log(self):
+        """Re-read every QSO from the GeoPackage into the Log tab, the
+        worked-before index and the spot list markers.  Returns the count."""
+        self.log_reload_timer.stop()
+        path, name = self._qso_gpkg_source()
+        try:
+            records = read_qso_records(path, name)
+        except Exception as exc:   # unreadable file: keep going with an empty log
+            records = []
+            self.log_count_label.setText(f"❌ Could not read the log ({exc}).")
+        self._hook_log_layer()
+        self._log_index = lu.LogIndex(records)
+        self.log_model.set_records(records, self._contest_dupes(records))
+        self.apply_log_filter()
+        self.update_worked_indicator()
+        self._refresh_spot_worked_markers()
+        return len(records)
+
+    def _add_logged_record(self, rec):
+        """A QSO was just logged from the dock: update without re-reading."""
+        if self._log_index is None:
+            self.refresh_log()          # first look-up reads everything, rec included
+            return
+        self._log_index.add(rec)
+        records = self.log_model.records + [rec]
+        self.log_model.set_records(records, self._contest_dupes(records))
+        self.apply_log_filter()
+        self._refresh_spot_worked_markers()
+
+    def is_contest_on(self):
+        return self.contest_check.isChecked()
+
+    def contest_rule(self):
+        return self.contest_rule_combo.currentData() or lu.RULE_BAND
+
+    def contest_start_utc(self):
+        """Contest start as the log's ISO text, e.g. '2026-12-18T14:00:00Z'."""
+        dt = self.contest_start_edit.dateTime().toUTC()
+        return dt.toString("yyyy-MM-ddTHH:mm:00") + "Z"
+
+    def _contest_dupes(self, records=None):
+        if not self.is_contest_on():
+            return set()
+        if records is None:
+            records = self.log_model.records
+        return lu.find_dupes(records, self.contest_rule(), self.contest_start_utc())
+
+    def find_dupe(self, call, band, mode):
+        """Earlier QSO in the contest period that makes this one a dupe."""
+        if not self.is_contest_on() or not lu.normalise_call(call):
+            return None
+        return self.log_index().dupe_of(call, band, mode, self.contest_rule(),
+                                        self.contest_start_utc())
+
+    def apply_log_filter(self):
+        self.log_search_timer.stop()
+        band = self.log_band_combo.currentText()
+        mode = self.log_mode_combo.currentText()
+        only = (self.log_model.dupes
+                if self.log_dupes_check.isChecked() and self.is_contest_on() else None)
+        self.log_model.set_filter(self.log_search_edit.text(),
+                                  "" if band == LOG_ALL_BANDS else band,
+                                  "" if mode == LOG_ALL_MODES else mode, only)
+        self._update_log_count()
+
+    def _update_log_count(self):
+        m = self.log_model
+        text = f"{len(m.visible):,} of {len(m.records):,} QSOs"
+        if self.is_contest_on():
+            n = len(m.dupes)
+            text += f" · {n} contest dupe{'' if n == 1 else 's'}"
+        self.log_count_label.setText(text)
+
+    def update_worked_indicator(self):
+        """Quick Log: worked-before summary and contest DUPE warning."""
+        self.worked_timer.stop()
+        call = lu.normalise_call(self.callsign_edit.text())
+        if not call:
+            self.worked_label.setText("")
+            self.dupe_label.setVisible(False)
+            return
+        band, mode = self.band_combo.currentText(), self.mode_combo.currentText()
+        info = self.log_index().worked(call, band, mode)
+        if info.is_new:
+            colour = "#2E7D32"
+        elif info.band_count == 0 or info.slot_count == 0:
+            colour = "#EF6C00"           # worked, but a new band / band-mode slot
+        else:
+            colour = "palette(text)"
+        self.worked_label.setStyleSheet(f"color: {colour}; font-weight: bold;")
+        self.worked_label.setText(info.text(band, mode))
+
+        prev = self.find_dupe(call, band, mode)
+        if prev is None:
+            self.dupe_label.setVisible(False)
+            self.dupe_label.setText("")
+        else:
+            self.dupe_label.setText(self._dupe_text(call, prev))
+            self.dupe_label.setVisible(True)
+
+    def _dupe_text(self, call, prev):
+        return (f"DUPE — {call} already worked at {lu.format_utc(prev.utc)} "
+                f"on {prev.band} {prev.mode} ({self.contest_rule_combo.currentText()})")
+
+    def _confirm_dupe(self, call, prev):
+        """Ask before logging a contest dupe.  True = log it anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Ham Logger — dupe")
+        box.setText(self._dupe_text(call, prev) + ".")
+        box.setInformativeText("Log this QSO anyway?")
+        log_btn = box.addButton("Log anyway", QMessageBox.AcceptRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is log_btn
+
+    def _on_contest_toggled(self, on):
+        if on:   # a new contest starts now (adjust the start if joining late)
+            self.contest_start_edit.blockSignals(True)
+            self.contest_start_edit.setDateTime(QDateTime.currentDateTimeUtc())
+            self.contest_start_edit.blockSignals(False)
+        self._update_contest_widgets()
+        self._on_contest_settings_changed()
+
+    def _set_contest_start_now(self):
+        self.contest_start_edit.setDateTime(QDateTime.currentDateTimeUtc())
+
+    def _update_contest_widgets(self):
+        on = self.is_contest_on()
+        for w in (self.contest_start_edit, self.contest_now_btn,
+                  self.contest_rule_combo, self.log_dupes_check):
+            w.setEnabled(on)
+        if not on and self.log_dupes_check.isChecked():
+            self.log_dupes_check.blockSignals(True)
+            self.log_dupes_check.setChecked(False)
+            self.log_dupes_check.blockSignals(False)
+
+    def _on_contest_settings_changed(self, *_args):
+        self.settings.setValue(SETTINGS_CONTEST_ON_KEY, self.is_contest_on())
+        self.settings.setValue(SETTINGS_CONTEST_START_KEY,
+                               self.contest_start_edit.dateTime().toUTC()
+                               .toString(Qt.ISODate))
+        self.settings.setValue(SETTINGS_CONTEST_RULE_KEY, self.contest_rule())
+        if self._log_index is None:
+            return               # nothing read yet: the first look-up computes dupes
+        self.log_model.set_dupes(self._contest_dupes())
+        self.apply_log_filter()
+        self.update_worked_indicator()
+
+    def _on_tab_changed(self, index):
+        if self.tabs.tabText(index) == "Log" and self._log_index is None:
+            self.refresh_log()
+
+    def _on_log_row_changed(self, current, _previous):
+        """Selecting a QSO in the Log tab selects it on the map and pans there."""
+        rec = self.log_model.record_at(current.row()) if current.isValid() else None
+        if rec is None:
+            return
+        layer = self.qso_layer if _layer_alive(self.qso_layer) else self._ensure_qso_layer()
+        if layer is not None and rec.fid is not None:
+            layer.selectByIds([rec.fid])
+        if rec.lon is None:
+            return
+        try:
+            canvas = self.iface.mapCanvas()
+            xf = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"),
+                                        canvas.mapSettings().destinationCrs(),
+                                        QgsProject.instance())
+            canvas.setCenter(xf.transform(QgsPointXY(rec.lon, rec.lat)))
+            canvas.refresh()
+        except (TypeError, QgsCsException, RuntimeError):
+            pass   # no usable canvas (tests) or point outside the map CRS
+
+    def _refresh_spot_worked_markers(self):
+        """Live Spots: 'Worked' column and callsign colour for each row."""
+        table = self.spots_table
+        if table.rowCount() == 0:
+            return
+        index = self.log_index()
+        for r in range(table.rowCount()):
+            call_item, freq_item = table.item(r, 0), table.item(r, 1)
+            if call_item is None:
+                continue
+            band = freq_khz_to_band(freq_item.text() if freq_item else "")
+            status = index.spot_status(call_item.text(), band)
+            item = table.item(r, SPOT_WORKED_COL)
+            if item is None:
+                item = QTableWidgetItem()
+                table.setItem(r, SPOT_WORKED_COL, item)
+            item.setText(SPOT_WORKED_TEXT[status])
+            item.setData(Qt.UserRole, status)
+            colour = SPOT_WORKED_COLOUR[status]
+            for it in (call_item, item):
+                it.setData(Qt.BackgroundRole, colour)   # None = normal background
+                it.setData(Qt.ForegroundRole,
+                           QColor("#000000") if colour is not None else None)
 
     # -----------------------------------------------------------------------
     # Beam heading readout (live, as you type the grid)
@@ -1626,6 +2191,7 @@ class HamLoggerDockWidget(QDockWidget):
                     pr.addFeatures(task.path_feats)
                 paths_layer.updateExtents()
                 paths_layer.triggerRepaint()
+            self.refresh_log()          # Log tab, worked-before and dupes
 
         msg = (f"✔ Imported {task.imported} QSOs "
                f"({task.duplicates} duplicates skipped, "
@@ -2163,6 +2729,7 @@ class HamLoggerDockWidget(QDockWidget):
                 table.item(r, 0).setData(Qt.UserRole + 1, spot["approx"])
                 if keep_key == (spot["callsign"], spot["freq"]):
                     restore_row = r
+            self._refresh_spot_worked_markers()
             if rows:
                 table.resizeColumnsToContents()
             if restore_row >= 0:
@@ -2591,6 +3158,7 @@ class HamLoggerDockWidget(QDockWidget):
         except RuntimeError:   # widget already destroyed
             return
         self._previous_crs = None
+        self._unhook_log_layer()
         self.qso_layer = self.paths_layer = self.spots_layer = None
         self.rings_layer = self.highlight_layer = None
         self.night_layer = self.sun_layer = None
@@ -2703,6 +3271,9 @@ class HamLoggerDockWidget(QDockWidget):
         self.refresh_timer.stop()
         self.sun_timer.stop()
         self.reply_timer.stop()
+        for t in (self.worked_timer, self.log_search_timer, self.log_reload_timer):
+            t.stop()
+        self._unhook_log_layer()
         self._stop_import_task()
         if self._main_window is not None:
             try:

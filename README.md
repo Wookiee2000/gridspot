@@ -49,3 +49,45 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
   in AEQD too). Clicking a QSO point shows that contact's beam. Untick the button to return to your previous map tool. A feed that gets no answer within 20 s is cancelled; a feed that
   fails keeps its previous spots while the others update. SOTA comes via Spothole because the SOTA API asks each
   application developer to register with SOTA first.
+
+## Log view
+The **Log** tab lists every QSO in the GeoPackage, newest first. Click a column header to sort by it (click again to
+reverse). The table reads the log straight from the GeoPackage and only draws the rows on screen, so it stays quick
+with tens of thousands of QSOs: on a 50,000-QSO test log, reading the whole log takes under a second and a search or
+re-sort a few hundredths of a second.
+
+- **Search** the callsign: plain text matches anywhere in the call, ignoring case (`g4ab` finds G4ABC and G4ABC/P);
+  `*` and `?` are wildcards over the whole call (`G4*`, `*/P`, `M0??Z`). The table updates as you type.
+- **Band** and **mode** filters; the line under the table shows how many QSOs match, e.g. "12 of 4,310 QSOs".
+- Click a row to select that QSO on the QSO Log layer and centre the map on it.
+- The table updates when you log a QSO, when an ADIF import finishes, and when the QSO Log layer is edited
+  elsewhere in QGIS (for example a QSO deleted in the attribute table). **Reload** re-reads it by hand.
+- The table is read-only: edit or delete QSOs in the layer's attribute table as usual.
+
+## Worked before
+As you type a callsign in Quick Log, a line under it shows either **New call** (green) or, for example,
+"Worked 3 times — last 2026-11-02 18:40Z on 40m CW · new band (20m)". It says whether the band and mode now
+selected are new for that station (orange) or already worked (normal text colour).
+
+Callsigns are compared ignoring case and spaces, and for worked-before the station's own call is used: G4ABC,
+G4ABC/P, G4ABC/M and F/G4ABC all count as the same station (the line says "as G4ABC/P" when the last QSO used a
+different form). The base call is the longest part between the slashes that contains both letters and digits.
+
+The Live Spots table has a **Worked** column: *New* (green) for a station you have never worked, *New band*
+(orange) for one worked before but not on the spot's band, and *Worked* otherwise.
+
+## Contest mode
+On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
+
+- **Start** (UTC) — only QSOs from this time on count. Ticking Contest mode sets it to now; change it if you
+  joined late or are restarting Ham Logger mid-contest, or press **Now**.
+- **Dupe rule** — *Callsign per band* (the default, and the most common contest rule), *Callsign per band and
+  mode*, or *Callsign once only*.
+- When the callsign in Quick Log is a dupe, a red **DUPE** label shows when you worked it and on which band and
+  mode. Pressing Log QSO then asks you to confirm: **Log anyway** saves it (marked "dupe, logged anyway" in the
+  status line), **Cancel** keeps the form as it is.
+- In the Log tab, dupes since the start are shaded red, the count line shows how many there are, and
+  **Show dupes only** lists just them.
+- For dupes the callsign is compared exactly as logged (ignoring case and spaces), so G4ABC/P is *not* a dupe of
+  G4ABC — contest rules normally treat a portable station as a different station.
+- The contest settings are remembered between sessions; untick Contest mode when the contest is over.
