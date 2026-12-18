@@ -249,6 +249,24 @@ def _paths_fields():
     return fields
 
 
+def _path_feature(da, fields, home_pt, target_pt, callsign, band, mode):
+    """One great-circle QSO path feature (or None).
+
+    Shared by the background tasks and the synchronous fallback so both give
+    identical results: 250 km vertex spacing, split at the antimeridian.
+    """
+    parts = da.geodesicLine(home_pt, target_pt, 250_000, True)
+    if not parts:
+        return None
+    feat = QgsFeature(fields)
+    feat.setGeometry(QgsGeometry.fromMultiPolylineXY(parts))
+    feat.setAttributes([
+        callsign, band, mode,
+        round(da.measureLine(home_pt, target_pt) / 1000.0, 1),
+    ])
+    return feat
+
+
 def _adif_record_values(rec):
     """Map one parsed ADIF record to QSO log values.
 
@@ -304,7 +322,9 @@ _ACTIVE_TASKS = set()
 
 
 class AdifImportTask(QgsTask):
-    """Background ADIF import (and the great-circle paths it needs).
+    """Background ADIF import (and the great-circle paths it needs), or —
+    with rebuild_only=True — a background rebuild of every QSO path
+    (Save & Rebuild); see PathRebuildTask.
 
     Runs in a QgsTaskManager worker thread.  It never touches a
     QgsVectorLayer: it parses the ADIF, reads the existing QSO keys and
@@ -318,8 +338,11 @@ class AdifImportTask(QgsTask):
     CHECK_EVERY = 500   # records between cancel checks / progress updates
 
     def __init__(self, data, gpkg_path, layer_name, home_pt, full_rebuild,
-                 distance_area, callback):
-        super().__init__("Ham Logger: importing ADIF log", QgsTask.CanCancel)
+                 distance_area, callback, rebuild_only=False):
+        super().__init__("Ham Logger: rebuilding great-circle paths" if rebuild_only
+                         else "Ham Logger: importing ADIF log", QgsTask.CanCancel)
+        self.kind = "rebuild" if rebuild_only else "import"
+        self.busy_what = "A path rebuild" if rebuild_only else "An ADIF import"
         self.data = data
         self.gpkg_path = gpkg_path
         self.layer_name = layer_name
@@ -347,7 +370,48 @@ class AdifImportTask(QgsTask):
             self.error = str(exc) or exc.__class__.__name__
             return False
 
+    @staticmethod
+    def _read_targets(lyr, names):
+        """(lon, lat, callsign, band, mode) for every QSO with a geometry."""
+        lyr.SetIgnoredFields([n for n in names if n not in ("callsign", "band", "mode")])
+        lyr.ResetReading()
+        targets = []
+        for f in lyr:
+            g = f.GetGeometryRef()
+            if g is None or g.IsEmpty():
+                continue
+            targets.append((g.GetX(), g.GetY(), f.GetField("callsign"),
+                            f.GetField("band"), f.GetField("mode")))
+        lyr.SetIgnoredFields([])
+        return targets
+
+    def _run_rebuild(self):
+        """Save & Rebuild: read every QSO (read-only connection), draw all paths."""
+        from osgeo import gdal, ogr
+        self.phase = "Reading QSO log"
+        with gdal.ExceptionMgr(useExceptions=True), ogr.ExceptionMgr(useExceptions=True):
+            ds = gdal.OpenEx(self.gpkg_path, gdal.OF_VECTOR)
+            try:
+                lyr = ds.GetLayerByName(self.layer_name)
+                if lyr is None:
+                    raise RuntimeError(f"layer {self.layer_name} not found")
+                defn = lyr.GetLayerDefn()
+                names = [defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())]
+                targets = self._read_targets(lyr, names)
+            finally:
+                ds = None
+        self.setProgress(10)
+        self.phase = "Drawing great-circle paths"
+        self.path_feats = self._make_paths(targets, 10)
+        if self.path_feats is None:
+            self.cancelled = True       # nothing applied: old paths stay as they were
+            return False
+        self.setProgress(100)
+        return True
+
     def _run(self):
+        if self.kind == "rebuild":
+            return self._run_rebuild()
         from osgeo import gdal, ogr
 
         self.phase = "Parsing ADIF"
@@ -435,20 +499,11 @@ class AdifImportTask(QgsTask):
                 if new and self.home_pt is not None:
                     self.phase = "Drawing great-circle paths"
                     if self.full_rebuild:
-                        lyr.SetIgnoredFields([n for n in names
-                                              if n not in ("callsign", "band", "mode")])
-                        lyr.ResetReading()
-                        targets = []
-                        for f in lyr:
-                            g = f.GetGeometryRef()
-                            if g is None or g.IsEmpty():
-                                continue
-                            targets.append((g.GetX(), g.GetY(), f.GetField("callsign"),
-                                            f.GetField("band"), f.GetField("mode")))
+                        targets = self._read_targets(lyr, names)
                     else:
                         targets = [(lon, lat, v["callsign"], v["band"], v["mode"])
                                    for v, (lat, lon) in new]
-                    self.path_feats = self._make_paths(targets)
+                    self.path_feats = self._make_paths(targets, 70)
                     if self.path_feats is None:
                         self.paths_cancelled = True
             finally:
@@ -456,26 +511,20 @@ class AdifImportTask(QgsTask):
         self.setProgress(100)
         return True
 
-    def _make_paths(self, targets):
+    def _make_paths(self, targets, start_pct):
+        """Path features for *targets*, or None if cancelled part-way."""
         feats = []
         total = max(1, len(targets))
+        span = 100 - start_pct
         for i, (lon, lat, call, band, mode) in enumerate(targets):
             if i % self.CHECK_EVERY == 0:
                 if self.isCanceled():
                     return None
-                self.setProgress(70 + 30 * i / total)
-            pt = QgsPointXY(lon, lat)
-            # 250 km vertex spacing, breakLine=True splits at antimeridian
-            parts = self.da.geodesicLine(self.home_pt, pt, 250_000, True)
-            if not parts:
-                continue
-            feat = QgsFeature(self.path_fields)
-            feat.setGeometry(QgsGeometry.fromMultiPolylineXY(parts))
-            feat.setAttributes([
-                call, band, mode,
-                round(self.da.measureLine(self.home_pt, pt) / 1000.0, 1),
-            ])
-            feats.append(feat)
+                self.setProgress(start_pct + span * i / total)
+            feat = _path_feature(self.da, self.path_fields, self.home_pt,
+                                 QgsPointXY(lon, lat), call, band, mode)
+            if feat is not None:
+                feats.append(feat)
         return feats
 
     # -- main thread ----------------------------------------------------------
@@ -488,6 +537,12 @@ class AdifImportTask(QgsTask):
         finally:
             self.callback = None
             _ACTIVE_TASKS.discard(self)
+
+
+def PathRebuildTask(gpkg_path, layer_name, home_pt, distance_area, callback):
+    """Background Save & Rebuild: same task class and path code as the import."""
+    return AdifImportTask(None, gpkg_path, layer_name, home_pt, True,
+                          distance_area, callback, rebuild_only=True)
 
 
 class _Cancelled(Exception):
@@ -1162,8 +1217,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def save_home_qth(self):
         if self.is_import_running():
-            self.log_status.setText(
-                self.IMPORT_BUSY_MSG.format("changing the Home QTH"))
+            self.log_status.setText(self._busy_msg("changing the Home QTH"))
             return
         qth = self.home_qth_edit.text().strip().upper()
         if parse_location(qth) is None:
@@ -1174,8 +1228,7 @@ class HamLoggerDockWidget(QDockWidget):
         self.settings.setValue(SETTINGS_QTH_KEY, qth)
         self.home_qth_edit.setText(qth)
         self._refresh_home_qth_info()
-        count = self.rebuild_paths()
-        status_parts = [f"✔ Home QTH saved: {qth}. Rebuilt {count} great-circle paths."]
+        status_parts = []
 
         # Re-centre AEQD if active
         if self.aeqd_btn.isChecked():
@@ -1191,7 +1244,16 @@ class HamLoggerDockWidget(QDockWidget):
             self._render_spots()
             status_parts.append("Spot bearings updated.")
 
-        self.log_status.setText(" ".join(status_parts))
+        extra = (" " + " ".join(status_parts)) if status_parts else ""
+        head = f"✔ Home QTH saved: {qth}."
+        if self.start_path_rebuild(done_prefix=head, done_suffix=extra):
+            self.log_status.setText(
+                f"{head} ⏳ Rebuilding great-circle paths in the background…{extra}")
+            return
+        # No task needed or possible (no QSO layer, or unsaved edits in it):
+        # the synchronous rebuild is quick for those cases.
+        count = self.rebuild_paths()
+        self.log_status.setText(f"{head} Rebuilt {count} great-circle paths.{extra}")
 
     # -----------------------------------------------------------------------
     # Great-circle paths
@@ -1199,18 +1261,18 @@ class HamLoggerDockWidget(QDockWidget):
 
     def _make_path_feature(self, home_pt, target_pt, callsign, band, mode):
         layer = self._ensure_paths_layer()
-        # 250 km vertex spacing, breakLine=True splits at antimeridian
-        parts = self.distance_area.geodesicLine(home_pt, target_pt, 250_000, True)
-        if not parts:
-            return None
-        dist_km = round(self.distance_area.measureLine(home_pt, target_pt) / 1000.0, 1)
-        feat = QgsFeature(layer.fields())
-        feat.setGeometry(QgsGeometry.fromMultiPolylineXY(parts))
-        feat.setAttributes([callsign, band, mode, dist_km])
-        return feat
+        return _path_feature(self.distance_area, layer.fields(), home_pt, target_pt,
+                             callsign, band, mode)
 
     def rebuild_paths(self):
-        """Rebuild the QSO Paths layer from every feature in the QSO log."""
+        """Rebuild the QSO Paths layer from every feature in the QSO log,
+        synchronously on the main thread; returns the number of paths.
+
+        Save & Rebuild uses start_path_rebuild() (background task) instead;
+        this is the fallback when the QSO layer has unsaved edits (only the
+        layer itself can see its edit buffer) and the reference the task's
+        results are tested against.
+        """
         home_pt = self._get_home_point()
         if home_pt is None:
             return 0
@@ -1225,6 +1287,61 @@ class HamLoggerDockWidget(QDockWidget):
             ["callsign", "band", "mode"], qso_layer.fields()
         )
         return self._append_paths(home_pt, qso_layer.getFeatures(request))
+
+    def start_path_rebuild(self, done_prefix="✔", done_suffix=""):
+        """Rebuild every QSO path in a background task (PathRebuildTask).
+
+        Returns True if a task was started.  False means nothing to do in the
+        background (no Home QTH / QSO layer) or the layer has unsaved edits;
+        callers then use rebuild_paths().  The paths layer is only changed
+        once the task has finished, so Cancel leaves it as it was.
+        """
+        if self.is_import_running():
+            return False
+        home_pt = self._get_home_point()
+        layer = self._ensure_qso_layer()
+        if home_pt is None or layer is None or not layer.isValid() or layer.isEditable():
+            return False
+        parts = QgsProviderRegistry.instance().decodeUri("ogr", layer.source())
+        gpkg_path = parts.get("path")
+        if not gpkg_path:
+            return False
+        task = PathRebuildTask(gpkg_path, parts.get("layerName") or "qso_log",
+                               QgsPointXY(home_pt), self.distance_area,
+                               self._on_rebuild_finished)
+        task.done_prefix, task.done_suffix = done_prefix, done_suffix
+        self._import_task = task
+        _ACTIVE_TASKS.add(task)
+        self._set_import_busy(True, kind="rebuild")
+        QgsApplication.taskManager().addTask(task)
+        return True
+
+    def _on_rebuild_finished(self, task):
+        """Main thread: swap in the paths a finished PathRebuildTask drew."""
+        if task is not self._import_task:
+            return
+        self._import_task = None
+        self._set_import_busy(False)
+        if task.cancelled:
+            self.log_status.setText(
+                f"{task.done_prefix} Path rebuild cancelled — the paths on the map were "
+                f"not changed. Press Save & Rebuild to try again.{task.done_suffix}")
+            return
+        if task.error or task.path_feats is None:
+            self.log_status.setText(
+                f"{task.done_prefix} ❌ Path rebuild failed ({task.error}) — the paths on "
+                f"the map were not changed.{task.done_suffix}")
+            return
+        paths_layer = self._ensure_paths_layer()
+        pr = paths_layer.dataProvider()
+        pr.truncate()
+        if task.path_feats:
+            pr.addFeatures(task.path_feats)
+        paths_layer.updateExtents()
+        paths_layer.triggerRepaint()
+        self.log_status.setText(
+            f"{task.done_prefix} Rebuilt {len(task.path_feats)} great-circle paths."
+            f"{task.done_suffix}")
 
     def _append_paths(self, home_pt, qso_features):
         """Add a great-circle path for each QSO feature; return how many."""
@@ -1271,12 +1388,17 @@ class HamLoggerDockWidget(QDockWidget):
 
     _qso_key = staticmethod(_qso_key)
 
-    IMPORT_BUSY_MSG = ("⏳ An ADIF import is running — wait for it to finish "
+    IMPORT_BUSY_MSG = ("⏳ {} is running — wait for it to finish "
                        "(or cancel it) before {}.")
+
+    def _busy_msg(self, action):
+        task = self._import_task
+        what = getattr(task, "busy_what", "An ADIF import")
+        return self.IMPORT_BUSY_MSG.format(what, action)
 
     def log_qso(self):
         if self.is_import_running():
-            self.log_status.setText(self.IMPORT_BUSY_MSG.format("logging a QSO"))
+            self.log_status.setText(self._busy_msg("logging a QSO"))
             return
         callsign = self.callsign_edit.text().strip().upper()
         grid = self.grid_edit.text().strip().upper()
@@ -1379,7 +1501,7 @@ class HamLoggerDockWidget(QDockWidget):
     def import_adif(self):
         """Ask for an ADIF file and import it in the background (AdifImportTask)."""
         if self.is_import_running():
-            self.log_status.setText(self.IMPORT_BUSY_MSG.format("starting another"))
+            self.log_status.setText(self._busy_msg("starting an import"))
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "Import ADIF Log", "",
@@ -1425,22 +1547,43 @@ class HamLoggerDockWidget(QDockWidget):
         QgsApplication.taskManager().addTask(task)
 
     def is_import_running(self):
+        """True while a background task (ADIF import or path rebuild) runs."""
         return self._import_task is not None
 
+    is_task_running = is_import_running
+
+    def is_rebuild_running(self):
+        return getattr(self._import_task, "kind", None) == "rebuild"
+
     def cancel_import(self):
+        """Cancel the running background task (import or rebuild)."""
         task = self._import_task
         if task is not None:
-            self.log_status.setText("Cancelling ADIF import…")
+            self.log_status.setText("Cancelling path rebuild…" if task.kind == "rebuild"
+                                    else "Cancelling ADIF import…")
             task.cancel()
 
-    def _set_import_busy(self, busy, filename=""):
+    cancel_task = cancel_import
+
+    def _set_import_busy(self, busy, filename="", kind="import"):
         self.import_adif_btn.setEnabled(not busy)
         self.save_qth_btn.setEnabled(not busy)
         self.import_row.setVisible(busy)
         self.import_cancel_btn.setEnabled(busy)
         if busy:
             self.import_progress.setValue(0)
-            self.log_status.setText(f"⏳ Importing {filename} in the background…")
+            if kind == "rebuild":
+                self.import_progress.setFormat("Rebuilding paths… %p%")
+                self.import_cancel_btn.setText("Cancel rebuild")
+                self.import_cancel_btn.setToolTip(
+                    "Stop the rebuild — the paths on the map are left unchanged")
+            else:
+                self.import_progress.setFormat("Importing ADIF… %p%")
+                self.import_cancel_btn.setText("Cancel import")
+                self.import_cancel_btn.setToolTip(
+                    "Stop the ADIF import — nothing is saved "
+                    "unless the QSOs were already written")
+                self.log_status.setText(f"⏳ Importing {filename} in the background…")
             self.import_poll_timer.start()
         else:
             self.import_poll_timer.stop()
@@ -1496,7 +1639,8 @@ class HamLoggerDockWidget(QDockWidget):
         self.log_status.setText(msg)
 
     def _stop_import_task(self, timeout_ms=15_000):
-        """Cancel a running import and wait for its worker (cleanup/unload).
+        """Cancel a running import or rebuild and wait for its worker
+        (cleanup/unload).  A rebuild never changes the paths layer here.
 
         Before the commit the task rolls back, so nothing is saved; if it is
         already past the commit the QSOs stay saved (paths are redrawn by
