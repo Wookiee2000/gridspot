@@ -53,6 +53,7 @@ from qgis.PyQt.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -1162,17 +1163,21 @@ class HamLoggerDockWidget(QDockWidget):
         self.contest_check.setChecked(
             self.settings.value(SETTINGS_CONTEST_ON_KEY, False, type=bool))
         # Contest preset: exchange, dupe rule and Cabrillo name in one choice
+        # The closed picker stretches across the Contest section (its size
+        # hint stays small, so a narrow dock never scrolls sideways); the
+        # drop-down list is made wide enough for the longest name, and the
+        # tooltip and the summary line below show the full name.
         self.contest_preset_combo = QComboBox()
         self.contest_preset_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.contest_preset_combo.setMinimumContentsLength(16)
+        self.contest_preset_combo.setMinimumContentsLength(12)
+        self.contest_preset_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         for key, p in cp.PRESETS.items():
             self.contest_preset_combo.addItem(p["label"], key)
+            tip = p["label"] + (f" — {p['summary']}" if p.get("summary") else "")
             self.contest_preset_combo.setItemData(
-                self.contest_preset_combo.count() - 1, p.get("summary", ""), Qt.ToolTipRole)
-        self.contest_preset_combo.setToolTip(
-            "Sets Exch Sent, the received-exchange check, the dupe rule and the "
-            "Cabrillo contest name. Custom / none leaves your own settings alone.")
+                self.contest_preset_combo.count() - 1, tip, Qt.ToolTipRole)
+        self._fit_preset_popup()
         preset = self.settings.value(SETTINGS_CONTEST_PRESET_KEY, cp.CUSTOM, type=str)
         if preset not in cp.PRESETS:
             preset = cp.CUSTOM
@@ -2114,6 +2119,26 @@ class HamLoggerDockWidget(QDockWidget):
         self.settings.setValue(SETTINGS_CONTEST_PRESET_KEY, self.contest_preset())
         self._apply_preset()
 
+    def preset_popup_text_width(self):
+        """Width in pixels of the longest preset name in the drop-down list."""
+        fm = self.contest_preset_combo.view().fontMetrics()
+        combo = self.contest_preset_combo
+        return max(fm.horizontalAdvance(combo.itemText(i)) for i in range(combo.count()))
+
+    def _fit_preset_popup(self):
+        """Make the drop-down list wide enough to show every preset name in
+        full (it may be wider than the closed picker)."""
+        view = self.contest_preset_combo.view()
+        scroll = view.style().pixelMetric(view.style().PM_ScrollBarExtent)
+        width = self.preset_popup_text_width() + scroll + 2 * view.frameWidth() + 24
+        view.setMinimumWidth(width)
+        self.contest_preset_combo.setProperty("popupMinimumWidth", width)
+
+    def _update_preset_tooltip(self, key):
+        general = ("Sets Exch Sent, the received-exchange check, the dupe rule and the "
+                   "Cabrillo contest name. Custom / none leaves your own settings alone.")
+        self.contest_preset_combo.setToolTip(f"{cp.get(key)['label']}\n\n{general}")
+
     def _apply_preset(self, initial=False):
         """Put the chosen preset into the Quick Log exchange fields and the
         dupe rule.  On start-up (*initial*) only hints and the fixed exchange
@@ -2121,6 +2146,7 @@ class HamLoggerDockWidget(QDockWidget):
         key = self.contest_preset()
         p = cp.get(key)
         self._shown_preset = key
+        self._update_preset_tooltip(key)
         if cp.is_custom(key):
             self.exch_sent_edit.setPlaceholderText(EXCH_SENT_PLACEHOLDER)
             self.exch_rcvd_edit.setPlaceholderText(EXCH_RCVD_PLACEHOLDER)
@@ -2129,7 +2155,7 @@ class HamLoggerDockWidget(QDockWidget):
             return
         self.exch_sent_edit.setPlaceholderText(p.get("sent_hint", EXCH_SENT_PLACEHOLDER))
         self.exch_rcvd_edit.setPlaceholderText(p.get("rcvd_hint", EXCH_RCVD_PLACEHOLDER))
-        info = p.get("summary", "")
+        info = f"{p['label']}: {p.get('summary', '')}"     # full name, word-wrapped
         if p.get("contest"):
             info += f" Cabrillo: {p['contest']}."
         self.contest_preset_info.setText(info)

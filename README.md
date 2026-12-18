@@ -100,7 +100,10 @@ On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
   stored.
 
 ## Contest presets
-The **Preset** picker in the Contest section sets everything for a common contest in one go:
+The **Preset** picker in the Contest section sets everything for a common contest in one go. The picker stretches
+across the section, so at the usual 460 px panel width every preset name shows in full; if your font or display
+scaling makes a name too long for the closed picker, the drop-down list is still wide enough for the longest name,
+the picker's tooltip gives the full name, and the line under the picker starts with it (from v0.2.12).
 
 - **Exch Sent**: either Auto serial (001, 002, …) or your own fixed exchange — your CQ zone (14 for the UK), ITU zone
   (27 for the UK), *zone DX* for CQ WW RTTY, or your power for ARRL DX. Change it if you operate from elsewhere (or
