@@ -11,6 +11,11 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
   into a GeoPackage at `<QGIS profile>/ham_logger_qsos.gpkg` (layer `qso_log`).
 - ADIF import / export (pure Python, ADIF 3.1.4). Re-importing a file skips QSOs already in the log
   (same callsign, date/time to the minute, band and mode). UTF-8 and Windows-1252 files are both read.
+  The import, and drawing the beam paths for it, runs in the background, so QGIS stays usable on big logs. Progress
+  shows in the panel and in the QGIS task bar, and **Cancel import** stops it. The new QSOs are saved in one go:
+  cancel or a write error before that point saves nothing. Import and Save & Rebuild are greyed out while it runs,
+  and logging a single QSO is refused with a message until it finishes. (Save & Rebuild itself still runs in the
+  foreground.)
 - Home QTH — your operating location as a Maidenhead grid (IO91wm) or decimal `lat, lon`, saved in settings. There is no default: the panel asks for it the first time it opens and shows a red warning until it is set, because every beam heading, path, distance ring and the AEQD centre is calculated from it. Great-circle beam lines to every contact, coloured by band.
 - Basemap toggle — OpenStreetMap tiles (needs internet) or the world map bundled with QGIS (works offline), always placed at the bottom of the layer list.
 - Beam heading readout: short path / long path bearing and distance.
@@ -30,7 +35,9 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
   | Other xOTA (GMA, HEMA, BOTA, lighthouses, ZLOTA, …) | Spothole aggregator | usually exact | no |
   | RBN skimmers | Spothole aggregator | often approximate (≈); very high volume | no |
 
-  Feeds are fetched in parallel, with optional auto-refresh every 60 s. Spothole is asked for its data at most every
+  Feeds are fetched in parallel, with optional auto-refresh every 60 s. Auto-refresh pauses while the panel is
+  closed or tabbed behind another panel, or QGIS is minimised (the status line says so). When you bring it back, spots
+  older than 60 s are fetched once straight away; otherwise the next refresh happens on the usual timer. Spothole is asked for its data at most every
   2 minutes, in one combined request, as its terms of use ask. The same station on the same frequency from two sources
   is shown once, preferring the programme feed's exact position. Each spot shows SP/LP heading, distance, source and
   reference; hover for comment, time and spotter. Select a spot to highlight its beam; double-click to prefill the log

@@ -8,7 +8,10 @@ Provides the complete Ham Logger UI:
                      (see spot_sources.py) with SP°/LP°/distance, auto-refresh,
                      double-click to pre-fill Quick Log, hover-beam highlight,
                      "Pick spot on map" tool (click a spot or QSO point on
-                     the map for its beam; works in AEQD too).
+                     the map for its beam; works in AEQD too).  Auto-refresh
+                     pauses while the panel is hidden or QGIS is minimised.
+  • ADIF import runs as a background QgsTask (AdifImportTask) with progress
+    and Cancel, so QGIS stays responsive on large logs.
 
 Layers managed by this widget:
   • QSO Log         — persistent GeoPackage (Points)
@@ -27,7 +30,7 @@ import os
 import time
 from datetime import datetime, timezone
 
-from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QUrlQuery, QVariant
+from qgis.PyQt.QtCore import QEvent, Qt, QTimer, QUrl, QUrlQuery, QVariant
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 from qgis.PyQt.QtWidgets import (
@@ -42,6 +45,7 @@ from qgis.PyQt.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -62,6 +66,7 @@ from qgis.core import (
     QgsFeatureRequest,
     QgsFillSymbol,
     QgsField,
+    QgsFields,
     QgsGeometry,
     QgsLineSymbol,
     QgsMarkerSymbol,
@@ -69,9 +74,11 @@ from qgis.core import (
     QgsPalLayerSettings,
     QgsPointXY,
     QgsProject,
+    QgsProviderRegistry,
     QgsRasterLayer,
     QgsRendererCategory,
     QgsSettings,
+    QgsTask,
     QgsTextBufferSettings,
     QgsTextFormat,
     QgsVectorFileWriter,
@@ -220,6 +227,273 @@ def _register_layer(layer, role):
     return layer
 
 
+QSO_KEY_FIELDS = ["callsign", "utc_datetime", "band", "mode"]
+
+
+def _qso_key(callsign, utc_datetime, band, mode):
+    """Identity of a QSO for duplicate detection on ADIF import."""
+    return (
+        _text(callsign).upper(),
+        _text(utc_datetime)[:16],   # minute precision (TIME_ON may lack seconds)
+        _text(band).lower(),
+        _text(mode).upper(),
+    )
+
+
+def _paths_fields():
+    """Attribute schema of the QSO Paths layer."""
+    fields = QgsFields()
+    for name, typ in (("callsign", QVariant.String), ("band", QVariant.String),
+                      ("mode", QVariant.String), ("distance_km", QVariant.Double)):
+        fields.append(QgsField(name, typ))
+    return fields
+
+
+def _adif_record_values(rec):
+    """Map one parsed ADIF record to QSO log values.
+
+    Returns (values, (lat, lon)) or None when the callsign or grid is missing.
+    """
+    call = rec.get("CALL", "").upper()
+    grid = rec.get("GRIDSQUARE", "").upper()
+    coords = maidenhead_to_latlon(grid)
+    if not call or coords is None:
+        return None
+
+    qso_date = rec.get("QSO_DATE", "")
+    time_on = rec.get("TIME_ON", "000000").ljust(6, "0")
+    if len(qso_date) == 8:
+        utc_dt = (
+            f"{qso_date[:4]}-{qso_date[4:6]}-{qso_date[6:8]}"
+            f"T{time_on[:2]}:{time_on[2:4]}:{time_on[4:6]}Z"
+        )
+    else:
+        utc_dt = ""
+
+    # Convert MHz → kHz if FREQ field present
+    freq_khz = ""
+    freq_mhz = rec.get("FREQ", "")
+    if freq_mhz:
+        try:
+            freq_khz = str(round(float(freq_mhz) * 1000.0, 1))
+        except ValueError:
+            freq_khz = freq_mhz
+
+    # ADIF band values are case-insensitive ("20M"); normalise to the
+    # lowercase labels used by the symbology, or derive from FREQ.
+    band = rec.get("BAND", "").strip().lower()
+    if not band and freq_khz:
+        band = freq_khz_to_band(freq_khz)
+
+    return {
+        "callsign":     call,
+        "utc_datetime": utc_dt,
+        "freq_khz":     freq_khz,
+        "band":         band,
+        "mode":         rec.get("MODE", "").upper(),
+        "rst_sent":     rec.get("RST_SENT", ""),
+        "rst_rcvd":     rec.get("RST_RCVD", ""),
+        "grid":         grid,
+        "comment":      rec.get("COMMENT", ""),
+    }, coords
+
+
+# Python QgsTask objects must stay referenced until finished() has run, or
+# the wrapper can be garbage-collected while the task manager still owns it.
+_ACTIVE_TASKS = set()
+
+
+class AdifImportTask(QgsTask):
+    """Background ADIF import (and the great-circle paths it needs).
+
+    Runs in a QgsTaskManager worker thread.  It never touches a
+    QgsVectorLayer: it parses the ADIF, reads the existing QSO keys and
+    writes the new QSOs through its own GDAL/OGR connection to the
+    GeoPackage (one transaction, rolled back on failure or Cancel), then
+    computes the path geometries.  finished() runs on the main thread and
+    hands the results to *callback*, which reloads the QSO layer and adds
+    the prepared path features to the memory layer.
+    """
+
+    CHECK_EVERY = 500   # records between cancel checks / progress updates
+
+    def __init__(self, data, gpkg_path, layer_name, home_pt, full_rebuild,
+                 distance_area, callback):
+        super().__init__("Ham Logger: importing ADIF log", QgsTask.CanCancel)
+        self.data = data
+        self.gpkg_path = gpkg_path
+        self.layer_name = layer_name
+        self.home_pt = home_pt              # QgsPointXY or None
+        self.full_rebuild = full_rebuild    # paths layer missing: draw them all
+        self.da = QgsDistanceArea(distance_area)   # private copy for this thread
+        self.path_fields = _paths_fields()
+        self.callback = callback            # set to None to detach (cleanup)
+        # results
+        self.phase = "Reading ADIF"
+        self.imported = self.duplicates = self.skipped = 0
+        self.path_feats = None              # list of QgsFeature, or None
+        self.error = None
+        self.write_failed = False
+        self.cancelled = False              # cancelled before commit: nothing saved
+        self.paths_cancelled = False        # QSOs saved, path drawing cancelled
+        self.started = False                # run() reached (False if cancelled while queued)
+
+    # -- worker thread ------------------------------------------------------
+    def run(self):
+        self.started = True
+        try:
+            return self._run()
+        except Exception as exc:   # report, never raise out of a worker thread
+            self.error = str(exc) or exc.__class__.__name__
+            return False
+
+    def _run(self):
+        from osgeo import gdal, ogr
+
+        self.phase = "Parsing ADIF"
+        records = parse_adif(self.data)
+        self.data = None
+        self.setProgress(10)
+        if self.isCanceled():
+            self.cancelled = True
+            return False
+
+        with gdal.ExceptionMgr(useExceptions=True), ogr.ExceptionMgr(useExceptions=True):
+            ds = gdal.OpenEx(self.gpkg_path, gdal.OF_VECTOR | gdal.OF_UPDATE)
+            try:
+                lyr = ds.GetLayerByName(self.layer_name)
+                if lyr is None:
+                    raise RuntimeError(f"layer {self.layer_name} not found")
+                defn = lyr.GetLayerDefn()
+                names = [defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())]
+
+                # Existing QSO identities, so re-importing a file does not duplicate it
+                self.phase = "Checking for duplicates"
+                lyr.SetIgnoredFields([n for n in names if n not in QSO_KEY_FIELDS]
+                                     + ["OGR_GEOMETRY"])
+                lyr.ResetReading()
+                seen = {_qso_key(*(f.GetField(n) for n in QSO_KEY_FIELDS)) for f in lyr}
+                lyr.SetIgnoredFields([])
+                self.setProgress(20)
+
+                new = []      # (values, (lat, lon))
+                total = max(1, len(records))
+                for i, rec in enumerate(records):
+                    if i % self.CHECK_EVERY == 0:
+                        if self.isCanceled():
+                            self.cancelled = True
+                            return False
+                        self.setProgress(20 + 20 * i / total)
+                    mapped = _adif_record_values(rec)
+                    if mapped is None:
+                        self.skipped += 1
+                        continue
+                    values, coords = mapped
+                    key = _qso_key(values["callsign"], values["utc_datetime"],
+                                   values["band"], values["mode"])
+                    if values["utc_datetime"] and key in seen:
+                        self.duplicates += 1
+                        continue
+                    seen.add(key)
+                    new.append((values, coords))
+                self.setProgress(40)
+
+                if new:
+                    # Single transaction: all new QSOs are saved, or none are.
+                    self.phase = "Saving QSOs"
+                    ds.StartTransaction()
+                    try:
+                        for i, (values, (lat, lon)) in enumerate(new):
+                            if i % self.CHECK_EVERY == 0:
+                                if self.isCanceled():
+                                    raise _Cancelled()
+                                self.setProgress(40 + 30 * i / len(new))
+                            f = ogr.Feature(defn)
+                            for name, value in values.items():
+                                if name in names:
+                                    f.SetField(name, value)
+                            g = ogr.Geometry(ogr.wkbPoint)
+                            g.AddPoint_2D(lon, lat)
+                            f.SetGeometry(g)
+                            lyr.CreateFeature(f)
+                        ds.CommitTransaction()
+                    except _Cancelled:
+                        ds.RollbackTransaction()
+                        self.cancelled = True
+                        return False
+                    except Exception as exc:
+                        try:
+                            ds.RollbackTransaction()
+                        except Exception:
+                            pass
+                        self.write_failed = True
+                        self.error = str(exc) or "write failed"
+                        return False
+                    self.imported = len(new)
+                self.setProgress(70)
+
+                if new and self.home_pt is not None:
+                    self.phase = "Drawing great-circle paths"
+                    if self.full_rebuild:
+                        lyr.SetIgnoredFields([n for n in names
+                                              if n not in ("callsign", "band", "mode")])
+                        lyr.ResetReading()
+                        targets = []
+                        for f in lyr:
+                            g = f.GetGeometryRef()
+                            if g is None or g.IsEmpty():
+                                continue
+                            targets.append((g.GetX(), g.GetY(), f.GetField("callsign"),
+                                            f.GetField("band"), f.GetField("mode")))
+                    else:
+                        targets = [(lon, lat, v["callsign"], v["band"], v["mode"])
+                                   for v, (lat, lon) in new]
+                    self.path_feats = self._make_paths(targets)
+                    if self.path_feats is None:
+                        self.paths_cancelled = True
+            finally:
+                ds = None   # close our connection (matters on Windows)
+        self.setProgress(100)
+        return True
+
+    def _make_paths(self, targets):
+        feats = []
+        total = max(1, len(targets))
+        for i, (lon, lat, call, band, mode) in enumerate(targets):
+            if i % self.CHECK_EVERY == 0:
+                if self.isCanceled():
+                    return None
+                self.setProgress(70 + 30 * i / total)
+            pt = QgsPointXY(lon, lat)
+            # 250 km vertex spacing, breakLine=True splits at antimeridian
+            parts = self.da.geodesicLine(self.home_pt, pt, 250_000, True)
+            if not parts:
+                continue
+            feat = QgsFeature(self.path_fields)
+            feat.setGeometry(QgsGeometry.fromMultiPolylineXY(parts))
+            feat.setAttributes([
+                call, band, mode,
+                round(self.da.measureLine(self.home_pt, pt) / 1000.0, 1),
+            ])
+            feats.append(feat)
+        return feats
+
+    # -- main thread ----------------------------------------------------------
+    def finished(self, result):
+        if not self.started:
+            self.cancelled = True           # cancelled before it ever ran
+        try:
+            if self.callback is not None:
+                self.callback(self)
+        finally:
+            self.callback = None
+            _ACTIVE_TASKS.discard(self)
+
+
+class _Cancelled(Exception):
+    pass
+
+
 PICK_TOLERANCE_PX = 10   # how close (screen pixels) a click must be to a spot
 
 
@@ -290,10 +564,21 @@ class HamLoggerDockWidget(QDockWidget):
         )
         self.distance_area.setEllipsoid("WGS84")
 
-        # Timer: live spot auto-refresh (60 s)
+        # Timer: live spot auto-refresh (60 s).  Ticks are skipped while the
+        # panel is hidden or QGIS is minimised (see _on_refresh_tick).
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(60_000)
-        self.refresh_timer.timeout.connect(lambda: self.fetch_spots())
+        self.refresh_timer.timeout.connect(self._on_refresh_tick)
+        self._panel_hidden = False        # closed or tabbed behind another dock
+        self._app_minimised = False       # QGIS main window minimised
+        self._spots_fetched_at = None     # monotonic time of the last spot request
+        self._spots_status_base = "No spots loaded."
+
+        # Background ADIF import (AdifImportTask) and its progress poller
+        self._import_task = None
+        self.import_poll_timer = QTimer(self)
+        self.import_poll_timer.setInterval(200)
+        self.import_poll_timer.timeout.connect(self._update_import_progress)
 
         # Timer: grey-line update (60 s)
         self.sun_timer = QTimer(self)
@@ -308,6 +593,18 @@ class HamLoggerDockWidget(QDockWidget):
         QgsProject.instance().layersRemoved.connect(self._on_layers_removed)
         # AEQD on/off or re-centred: the night polygon depends on the CRS
         QgsProject.instance().crsChanged.connect(self._on_project_crs_changed)
+
+        # Pause spot refreshing while the panel cannot be seen
+        self.visibilityChanged.connect(self._on_panel_visibility_changed)
+        self._main_window = None
+        try:
+            mw = iface.mainWindow()
+        except Exception:
+            mw = None
+        if isinstance(mw, QWidget):
+            self._main_window = mw
+            mw.installEventFilter(self)
+            self._app_minimised = bool(mw.windowState() & Qt.WindowMinimized)
 
     # -----------------------------------------------------------------------
     # UI construction
@@ -404,6 +701,21 @@ class HamLoggerDockWidget(QDockWidget):
         adif_row.addWidget(self.import_adif_btn)
         adif_row.addWidget(self.export_adif_btn)
 
+        # Background import progress (hidden while idle)
+        self.import_progress = QProgressBar()
+        self.import_progress.setRange(0, 100)
+        self.import_progress.setFormat("Importing ADIF… %p%")
+        self.import_cancel_btn = QPushButton("Cancel import")
+        self.import_cancel_btn.setToolTip("Stop the ADIF import — nothing is saved "
+                                          "unless the QSOs were already written")
+        self.import_cancel_btn.clicked.connect(self.cancel_import)
+        self.import_row = QWidget()
+        progress_row = QHBoxLayout(self.import_row)
+        progress_row.setContentsMargins(0, 0, 0, 0)
+        progress_row.addWidget(self.import_progress, 1)
+        progress_row.addWidget(self.import_cancel_btn)
+        self.import_row.setVisible(False)
+
         # Map overlay toggles
         self.aeqd_btn = QPushButton("AEQD Projection")
         self.aeqd_btn.setCheckable(True)
@@ -455,6 +767,7 @@ class HamLoggerDockWidget(QDockWidget):
         log_layout.addLayout(form)
         log_layout.addWidget(self.log_btn)
         log_layout.addLayout(adif_row)
+        log_layout.addWidget(self.import_row)
         log_layout.addLayout(map_row)
         log_layout.addLayout(basemap_row)
         log_layout.addWidget(self.log_status)
@@ -580,13 +893,7 @@ class HamLoggerDockWidget(QDockWidget):
             return existing
 
         layer = QgsVectorLayer("MultiLineString?crs=EPSG:4326", "QSO Paths", "memory")
-        pr = layer.dataProvider()
-        pr.addAttributes([
-            QgsField("callsign",    QVariant.String),
-            QgsField("band",        QVariant.String),
-            QgsField("mode",        QVariant.String),
-            QgsField("distance_km", QVariant.Double),
-        ])
+        layer.dataProvider().addAttributes(_paths_fields().toList())
         layer.updateFields()
         self._apply_band_symbology(layer, is_line=True)
         self.paths_layer = _register_layer(layer, "paths")
@@ -854,6 +1161,10 @@ class HamLoggerDockWidget(QDockWidget):
                       "Examples: IO91wm   ·   FN31   ·   51.5074, -0.1278")
 
     def save_home_qth(self):
+        if self.is_import_running():
+            self.log_status.setText(
+                self.IMPORT_BUSY_MSG.format("changing the Home QTH"))
+            return
         qth = self.home_qth_edit.text().strip().upper()
         if parse_location(qth) is None:
             self.log_status.setText(
@@ -958,17 +1269,15 @@ class HamLoggerDockWidget(QDockWidget):
         pr = layer.dataProvider()
         return "; ".join(pr.errors()[-3:]) if pr.hasErrors() else "write failed"
 
-    @staticmethod
-    def _qso_key(callsign, utc_datetime, band, mode):
-        """Identity of a QSO for duplicate detection on ADIF import."""
-        return (
-            _text(callsign).upper(),
-            _text(utc_datetime)[:16],   # minute precision (TIME_ON may lack seconds)
-            _text(band).lower(),
-            _text(mode).upper(),
-        )
+    _qso_key = staticmethod(_qso_key)
+
+    IMPORT_BUSY_MSG = ("⏳ An ADIF import is running — wait for it to finish "
+                       "(or cancel it) before {}.")
 
     def log_qso(self):
+        if self.is_import_running():
+            self.log_status.setText(self.IMPORT_BUSY_MSG.format("logging a QSO"))
+            return
         callsign = self.callsign_edit.text().strip().upper()
         grid = self.grid_edit.text().strip().upper()
 
@@ -1068,6 +1377,10 @@ class HamLoggerDockWidget(QDockWidget):
     # -----------------------------------------------------------------------
 
     def import_adif(self):
+        """Ask for an ADIF file and import it in the background (AdifImportTask)."""
+        if self.is_import_running():
+            self.log_status.setText(self.IMPORT_BUSY_MSG.format("starting another"))
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Import ADIF Log", "",
             "ADIF Files (*.adi *.adif);;All Files (*)"
@@ -1078,8 +1391,9 @@ class HamLoggerDockWidget(QDockWidget):
         try:
             # Bytes in: ADIF field lengths are byte counts, and many Windows
             # loggers write cp1252 rather than UTF-8 — parse_adif handles both.
+            # Reading is quick; parsing happens in the task.
             with open(path, "rb") as fh:
-                records = parse_adif(fh.read())
+                data = fh.read()
         except OSError as exc:
             self.log_status.setText(f"❌ Could not read file: {exc}")
             return
@@ -1088,99 +1402,116 @@ class HamLoggerDockWidget(QDockWidget):
         if layer is None or not layer.isValid():
             self.log_status.setText("❌ Could not open QSO GeoPackage layer.")
             return
+        parts = QgsProviderRegistry.instance().decodeUri("ogr", layer.source())
+        gpkg_path = parts.get("path")
+        layer_name = parts.get("layerName") or "qso_log"
+        if not gpkg_path or layer.isEditable():
+            self.log_status.setText(
+                "❌ The QSO Log layer is in edit mode — save or discard your edits first."
+                if layer.isEditable() else "❌ Could not locate the QSO GeoPackage file."
+            )
+            return
 
-        # Existing QSO identities, so re-importing a file does not duplicate it
-        key_fields = ["callsign", "utc_datetime", "band", "mode"]
-        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
-        request.setSubsetOfAttributes(key_fields, layer.fields())
-        seen = {
-            self._qso_key(*(f[n] for n in key_fields))
-            for f in layer.getFeatures(request)
-        }
+        home_pt = self._get_home_point()
+        # Existing arcs are unchanged, so only add arcs for the new QSOs —
+        # unless the paths layer doesn't exist yet, then build it fully.
+        full = not (_layer_alive(self.paths_layer) or _find_role_layer("paths"))
+        task = AdifImportTask(data, gpkg_path, layer_name,
+                              QgsPointXY(home_pt) if home_pt is not None else None,
+                              full, self.distance_area, self._on_import_finished)
+        self._import_task = task
+        _ACTIVE_TASKS.add(task)
+        self._set_import_busy(True, os.path.basename(path))
+        QgsApplication.taskManager().addTask(task)
 
-        new_feats = []
-        skipped = 0
-        duplicates = 0
-        for rec in records:
-            call = rec.get("CALL", "").upper()
-            grid = rec.get("GRIDSQUARE", "").upper()
-            coords = maidenhead_to_latlon(grid)
-            if not call or coords is None:
-                skipped += 1
-                continue
+    def is_import_running(self):
+        return self._import_task is not None
 
-            qso_date = rec.get("QSO_DATE", "")
-            time_on = rec.get("TIME_ON", "000000").ljust(6, "0")
-            if len(qso_date) == 8:
-                utc_dt = (
-                    f"{qso_date[:4]}-{qso_date[4:6]}-{qso_date[6:8]}"
-                    f"T{time_on[:2]}:{time_on[2:4]}:{time_on[4:6]}Z"
-                )
-            else:
-                utc_dt = ""
+    def cancel_import(self):
+        task = self._import_task
+        if task is not None:
+            self.log_status.setText("Cancelling ADIF import…")
+            task.cancel()
 
-            # Convert MHz → kHz if FREQ field present
-            freq_khz = ""
-            freq_mhz = rec.get("FREQ", "")
-            if freq_mhz:
-                try:
-                    freq_khz = str(round(float(freq_mhz) * 1000.0, 1))
-                except ValueError:
-                    freq_khz = freq_mhz
+    def _set_import_busy(self, busy, filename=""):
+        self.import_adif_btn.setEnabled(not busy)
+        self.save_qth_btn.setEnabled(not busy)
+        self.import_row.setVisible(busy)
+        self.import_cancel_btn.setEnabled(busy)
+        if busy:
+            self.import_progress.setValue(0)
+            self.log_status.setText(f"⏳ Importing {filename} in the background…")
+            self.import_poll_timer.start()
+        else:
+            self.import_poll_timer.stop()
 
-            # ADIF band values are case-insensitive ("20M"); normalise to the
-            # lowercase labels used by the symbology, or derive from FREQ.
-            band = rec.get("BAND", "").strip().lower()
-            if not band and freq_khz:
-                band = freq_khz_to_band(freq_khz)
+    def _update_import_progress(self):
+        task = self._import_task
+        if task is None:
+            return
+        self.import_progress.setValue(int(task.progress()))
+        if not task.isCanceled():
+            self.log_status.setText(f"⏳ {task.phase}… {int(task.progress())}%")
 
-            mode = rec.get("MODE", "").upper()
-            key = self._qso_key(call, utc_dt, band, mode)
-            if utc_dt and key in seen:
-                duplicates += 1
-                continue
-            seen.add(key)
+    def _on_import_finished(self, task):
+        """Main thread: apply the results of a finished AdifImportTask."""
+        if task is not self._import_task:
+            return
+        self._import_task = None
+        self._set_import_busy(False)
 
-            lat, lon = coords
-            feat = self._new_qso_feature(layer, QgsPointXY(lon, lat), {
-                "callsign":     call,
-                "utc_datetime": utc_dt,
-                "freq_khz":     freq_khz,
-                "band":         band,
-                "mode":         mode,
-                "rst_sent":     rec.get("RST_SENT", ""),
-                "rst_rcvd":     rec.get("RST_RCVD", ""),
-                "grid":         grid,
-                "comment":      rec.get("COMMENT", ""),
-            })
-            new_feats.append(feat)
+        if task.cancelled:
+            self.log_status.setText("Import cancelled — nothing saved.")
+            return
+        if task.error and not task.imported:
+            self.log_status.setText(f"❌ Import failed — nothing saved ({task.error}).")
+            return
 
-        if new_feats:
-            # Single batched write (the OGR provider wraps it in a transaction)
-            ok, _ = layer.dataProvider().addFeatures(new_feats)
-            if not ok:
-                self.log_status.setText(
-                    f"❌ Import failed — nothing saved ({self._provider_error(layer)})."
-                )
-                return
-            layer.updateExtents()
-            layer.triggerRepaint()
-            # Existing arcs are unchanged, so only add arcs for the new QSOs —
-            # unless the paths layer doesn't exist yet, then build it fully.
-            home_pt = self._get_home_point()
-            if home_pt is not None:
-                if _layer_alive(self.paths_layer) or _find_role_layer("paths"):
-                    self._append_paths(home_pt, new_feats)
-                else:
-                    self.rebuild_paths()
+        home_pt = self._get_home_point()
+        if task.imported:
+            layer = self._ensure_qso_layer()
+            if layer is not None:
+                layer.reload()          # rows were written by the task's own connection
+                layer.updateExtents()
+                layer.triggerRepaint()
+            if task.path_feats is not None and home_pt is not None:
+                paths_layer = self._ensure_paths_layer()
+                pr = paths_layer.dataProvider()
+                if task.full_rebuild:
+                    pr.truncate()
+                if task.path_feats:
+                    pr.addFeatures(task.path_feats)
+                paths_layer.updateExtents()
+                paths_layer.triggerRepaint()
 
-        self.log_status.setText(
-            f"✔ Imported {len(new_feats)} QSOs "
-            f"({duplicates} duplicates skipped, "
-            f"{skipped} skipped — missing callsign or grid)."
-            + ("" if self._get_home_point() is not None else
-               " No beam paths drawn: set your Home QTH, then Save & Rebuild.")
-        )
+        msg = (f"✔ Imported {task.imported} QSOs "
+               f"({task.duplicates} duplicates skipped, "
+               f"{task.skipped} skipped — missing callsign or grid).")
+        if home_pt is None:
+            msg += " No beam paths drawn: set your Home QTH, then Save & Rebuild."
+        elif task.paths_cancelled:
+            msg += " Path drawing cancelled — use Save & Rebuild to draw them."
+        elif task.error:
+            msg += f" ❌ Paths not drawn ({task.error}) — use Save & Rebuild."
+        self.log_status.setText(msg)
+
+    def _stop_import_task(self, timeout_ms=15_000):
+        """Cancel a running import and wait for its worker (cleanup/unload).
+
+        Before the commit the task rolls back, so nothing is saved; if it is
+        already past the commit the QSOs stay saved (paths are redrawn by
+        Save & Rebuild or the next start).
+        """
+        task, self._import_task = self._import_task, None
+        self.import_poll_timer.stop()
+        if task is None:
+            return
+        task.callback = None          # do not call back into this widget
+        task.cancel()
+        try:
+            task.waitForFinished(timeout_ms)
+        except RuntimeError:
+            pass
 
     def export_adif(self):
         layer = self._ensure_qso_layer()
@@ -1433,6 +1764,58 @@ class HamLoggerDockWidget(QDockWidget):
         else:
             self.auto_btn.setText("Start Auto (60s)")
             self.refresh_timer.stop()
+        self._set_spots_status(self._spots_status_base)
+
+    # -- pause while hidden -------------------------------------------------
+    PAUSED_NOTE = "⏸ Auto-refresh paused"
+
+    @property
+    def refresh_paused(self):
+        """True while the panel is closed, tabbed behind another dock or
+        QGIS is minimised: no spot requests are made then."""
+        return self._panel_hidden or self._app_minimised
+
+    def _on_refresh_tick(self):
+        if not self.refresh_paused:
+            self.fetch_spots()
+
+    def _on_panel_visibility_changed(self, visible):
+        self._set_refresh_paused(hidden=not visible)
+
+    def eventFilter(self, obj, event):
+        if obj is self._main_window and event.type() == QEvent.WindowStateChange:
+            self._set_refresh_paused(
+                minimised=bool(obj.windowState() & Qt.WindowMinimized))
+        return super().eventFilter(obj, event)
+
+    def _set_refresh_paused(self, hidden=None, minimised=None):
+        was = self.refresh_paused
+        if hidden is not None:
+            self._panel_hidden = hidden
+        if minimised is not None:
+            self._app_minimised = minimised
+        now = self.refresh_paused
+        if was == now:
+            return
+        # In-flight replies are left to finish (at most SPOTS_TIMEOUT_MS):
+        # aborting would record them as failures and reset the Spothole throttle.
+        if not now and self.auto_btn.isChecked():
+            age = (None if self._spots_fetched_at is None
+                   else time.monotonic() - self._spots_fetched_at)
+            if age is None or age * 1000 >= self.refresh_timer.interval():
+                self.fetch_spots()     # stale: refresh once now (throttle still applies)
+                return
+        self._set_spots_status(self._spots_status_base)
+
+    def _set_spots_status(self, text):
+        """Show *text* in the Live Spots status line, with the paused note
+        on top while auto-refresh is paused."""
+        self._spots_status_base = text
+        if self.refresh_paused and self.auto_btn.isChecked():
+            why = ("the Ham Logger panel is hidden" if self._panel_hidden
+                   else "QGIS is minimised")
+            text = f"{self.PAUSED_NOTE} while {why} — resumes when it is shown.\n{text}"
+        self.spots_status.setText(text)
 
     def _feed_url(self, feed, providers=()):
         if feed == "pota":
@@ -1448,12 +1831,14 @@ class HamLoggerDockWidget(QDockWidget):
         """Request every enabled feed (or just *only_feeds*) in parallel."""
         if self._replies:
             return  # previous refresh still in flight
+        if self.refresh_paused:
+            return  # panel hidden: resumes when it is shown again
         feeds = ss.feeds_for(self._enabled_sources)
         if only_feeds is not None:
             feeds = [f for f in feeds if f in only_feeds]
         if not feeds:
             if not self._enabled_sources:
-                self.spots_status.setText("No spot sources selected — tick at least one.")
+                self._set_spots_status("No spot sources selected — tick at least one.")
             return
 
         providers = ss.spothole_providers(self._enabled_sources)
@@ -1464,6 +1849,7 @@ class HamLoggerDockWidget(QDockWidget):
             if (last_p == providers and "spothole" in self._feed_spots
                     and time.monotonic() - last_t < ss.SPOTHOLE_MIN_INTERVAL_S):
                 feeds.remove("spothole")
+        self._spots_fetched_at = time.monotonic()
         if not feeds:
             self._render_spots()
             return
@@ -1480,7 +1866,7 @@ class HamLoggerDockWidget(QDockWidget):
             reply.finished.connect(lambda f=feed: self._on_feed_reply(f))
             if feed == "spothole":
                 self._spothole_last = (time.monotonic(), providers)
-        self.spots_status.setText(
+        self._set_spots_status(
             "Fetching " + ", ".join(ss.FEED_LABELS[f] for f in feeds) + " spots…"
         )
         # Without a watchdog a stalled connection would block every later refresh.
@@ -1533,7 +1919,7 @@ class HamLoggerDockWidget(QDockWidget):
         """Merge cached feeds for the enabled sources and redraw layer + table."""
         spots, dupes = ss.merge_spots(self._feed_spots, self._enabled_sources)
         self._update_spots_layer_and_table(spots)
-        self.spots_status.setText(self._spots_summary(spots, dupes))
+        self._set_spots_status(self._spots_summary(spots, dupes))
 
     def _spots_summary(self, spots, dupes):
         lines = []
@@ -2169,10 +2555,21 @@ class HamLoggerDockWidget(QDockWidget):
     # -----------------------------------------------------------------------
 
     def cleanup(self):
-        """Stop timers and abort any in-flight network request."""
+        """Stop timers, the background import and any in-flight network request."""
         self.refresh_timer.stop()
         self.sun_timer.stop()
         self.reply_timer.stop()
+        self._stop_import_task()
+        if self._main_window is not None:
+            try:
+                self._main_window.removeEventFilter(self)
+            except RuntimeError:
+                pass
+            self._main_window = None
+        try:
+            self.visibilityChanged.disconnect(self._on_panel_visibility_changed)
+        except (TypeError, RuntimeError):
+            pass
         try:
             QgsProject.instance().cleared.disconnect(self._on_project_cleared)
         except (TypeError, RuntimeError):
