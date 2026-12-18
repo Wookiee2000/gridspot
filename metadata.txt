@@ -2,8 +2,9 @@
 name=Ham Logger
 qgisMinimumVersion=3.22
 description=Amateur radio QSO contact logger and live spots viewer (POTA, WWFF, SOTA, DX cluster) with great-circle paths, grey line, and beam headings.
-version=0.2.4
-changelog=0.2.4 More live spot sources: WWFF (direct), SOTA, DX cluster, other xOTA programmes (GMA, HEMA, BOTA and more) and RBN skimmers via Spothole, alongside POTA. Tick-box per source (remembered); feeds fetched in parallel, a failing feed keeps its previous spots; duplicate spots merged; approximate DX-cluster positions marked with ≈; Source and Ref columns and spot tooltips; Spothole polled at most every 2 minutes.
+version=0.2.5
+changelog=0.2.5 Grey line fixed in the AEQD projection: the night side is now shaded (it was shaded on the day side whenever your QTH was in daylight) and it is redrawn when the projection changes. New 'Pick spot on map' tool on the Live Spots tab: click a spot on the map for its SP/LP bearing, distance and highlight beam, with the matching table row selected; clicking a QSO point shows its beam too.
+    0.2.4 More live spot sources: WWFF (direct), SOTA, DX cluster, other xOTA programmes (GMA, HEMA, BOTA and more) and RBN skimmers via Spothole, alongside POTA. Tick-box per source (remembered); feeds fetched in parallel, a failing feed keeps its previous spots; duplicate spots merged; approximate DX-cluster positions marked with ≈; Source and Ref columns and spot tooltips; Spothole polled at most every 2 minutes.
     0.2.3 Home QTH: no silent IO93 default; asks for your location on first open; accepts grid or decimal lat, lon; shows resolved position and a warning when unset or invalid; log/import say when no beam path could be drawn. New Basemap toggle: OpenStreetMap (online) or the QGIS world map (offline), kept at the bottom of the layer list. Fixed 'Save & Rebuild' button label.
     0.2.2 Reliability: POTA request timeout; bad/failed responses keep previous spots; selected spot kept across refresh; GeoPackage write failures reported; ADIF re-import skips duplicates; ADIF byte lengths and cp1252 files handled; NULL never exported; no duplicate layers after plugin reload; toggles reset on new project; band follows frequency.
 author=Your Name

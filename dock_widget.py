@@ -6,7 +6,9 @@ Provides the complete Ham Logger UI:
                      live SP/LP/distance beam readout, Home QTH, map toggles.
   • Live Spots tab — POTA, WWFF, SOTA, DX-cluster, other xOTA and RBN spots
                      (see spot_sources.py) with SP°/LP°/distance, auto-refresh,
-                     double-click to pre-fill Quick Log, hover-beam highlight.
+                     double-click to pre-fill Quick Log, hover-beam highlight,
+                     "Pick spot on map" tool (click a spot or QSO point on
+                     the map for its beam; works in AEQD too).
 
 Layers managed by this widget:
   • QSO Log         — persistent GeoPackage (Points)
@@ -14,7 +16,8 @@ Layers managed by this widget:
   • Live Spots      — in-memory Points, band-coloured
   • Distance Rings  — in-memory MultiLineString, labelled geodesic rings
   • Highlight Beam  — in-memory MultiLineString, single bright arc to selected spot
-  • Grey Line (Night) — in-memory Polygon, night hemisphere
+  • Grey Line (Night) — in-memory Polygon, night hemisphere (built directly in
+                        the AEQD CRS when that projection is on)
   • Sun Position    — in-memory Point, subsolar position
 """
 
@@ -51,7 +54,9 @@ from qgis.core import (
     QgsApplication,
     QgsCategorizedSymbolRenderer,
     QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
     QgsCoordinateTransformContext,
+    QgsCsException,
     QgsDistanceArea,
     QgsFeature,
     QgsFeatureRequest,
@@ -73,6 +78,7 @@ from qgis.core import (
     QgsVectorLayer,
     QgsVectorLayerSimpleLabeling,
 )
+from qgis.gui import QgsMapTool
 
 from .adif_utils import (
     format_adif, freq_khz_to_band, latlon_to_maidenhead, maidenhead_to_latlon,
@@ -162,6 +168,34 @@ def _layer_alive(layer):
         return False
 
 
+def _aeqd_centre(crs):
+    """(lat_0, lon_0) if *crs* is an azimuthal equidistant projection, else None."""
+    try:
+        proj = crs.toProj() if crs is not None and crs.isValid() else ""
+    except RuntimeError:
+        return None
+    if "+proj=aeqd" not in proj:
+        return None
+    params = {}
+    for tok in proj.split():
+        if tok.startswith("+") and "=" in tok:
+            k, v = tok[1:].split("=", 1)
+            params[k] = v
+    try:
+        return float(params.get("lat_0", 0.0)), float(params.get("lon_0", 0.0))
+    except ValueError:
+        return None
+
+
+def _unit_vec(lat_deg, lon_deg):
+    la, lo = math.radians(lat_deg), math.radians(lon_deg)
+    return (math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo), math.sin(la))
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
 def _text(value):
     """Attribute value as a plain string; NULL/None become "" (not "NULL")."""
     if value is None or value == NULL:
@@ -184,6 +218,23 @@ def _register_layer(layer, role):
     layer.setCustomProperty(ROLE_PROPERTY, role)
     QgsProject.instance().addMapLayer(layer)
     return layer
+
+
+PICK_TOLERANCE_PX = 10   # how close (screen pixels) a click must be to a spot
+
+
+class SpotPickTool(QgsMapTool):
+    """Map tool: a left click hands the clicked screen position to *callback*,
+    which finds the nearest plotted spot (or QSO) and selects it."""
+
+    def __init__(self, canvas, callback):
+        super().__init__(canvas)
+        self._callback = callback
+        self.setCursor(Qt.CrossCursor)
+
+    def canvasReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._callback(event.pos())
 
 
 # ===========================================================================
@@ -227,6 +278,10 @@ class HamLoggerDockWidget(QDockWidget):
         # CRS to restore after AEQD toggle
         self._previous_crs = None
 
+        # "Pick spot on map" tool and the map tool it replaced
+        self.pick_tool = None
+        self._prev_map_tool = None
+
         # Distance/bearing engine
         self.distance_area = QgsDistanceArea()
         self.distance_area.setSourceCrs(
@@ -251,6 +306,8 @@ class HamLoggerDockWidget(QDockWidget):
         QgsProject.instance().cleared.connect(self._on_project_cleared)
         # Basemap removed by hand in the Layers panel -> switch toggle off
         QgsProject.instance().layersRemoved.connect(self._on_layers_removed)
+        # AEQD on/off or re-centred: the night polygon depends on the CRS
+        QgsProject.instance().crsChanged.connect(self._on_project_crs_changed)
 
     # -----------------------------------------------------------------------
     # UI construction
@@ -414,8 +471,16 @@ class HamLoggerDockWidget(QDockWidget):
         self.auto_btn = QPushButton("Start Auto (60s)")
         self.auto_btn.setCheckable(True)
         self.auto_btn.toggled.connect(self.toggle_auto_refresh)
+        self.pick_btn = QPushButton("Pick spot on map")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setToolTip(
+            "Click a spot on the map to show its beam heading, as a double-click "
+            "in the table does. Clicking one of your logged QSOs shows its heading too."
+        )
+        self.pick_btn.toggled.connect(self.toggle_pick_tool)
         btn_row.addWidget(self.refresh_btn)
         btn_row.addWidget(self.auto_btn)
+        btn_row.addWidget(self.pick_btn)
 
         # Spot sources: one checkbox each, remembered in settings
         src_grid = QGridLayout()
@@ -1632,6 +1697,158 @@ class HamLoggerDockWidget(QDockWidget):
             self._highlight_beam_to(QgsPointXY(lon, lat), call)
 
     # -----------------------------------------------------------------------
+    # Pick a spot (or QSO) on the map
+    # -----------------------------------------------------------------------
+
+    def toggle_pick_tool(self, enabled):
+        canvas = self.iface.mapCanvas()
+        if enabled:
+            if self.pick_tool is None:
+                self.pick_tool = SpotPickTool(canvas, self.pick_at)
+                self.pick_tool.deactivated.connect(self._on_pick_tool_deactivated)
+            current = canvas.mapTool()
+            if current is not self.pick_tool:
+                self._prev_map_tool = current
+            canvas.setMapTool(self.pick_tool)
+            self.spots_status.setText(
+                "Click a spot on the map to show its beam heading. "
+                "Click the button again to stop."
+            )
+        else:
+            self._restore_previous_map_tool()
+
+    def _restore_previous_map_tool(self):
+        """Hand the canvas back to whatever tool was active before picking."""
+        tool, prev = self.pick_tool, self._prev_map_tool
+        self._prev_map_tool = None
+        if tool is None:
+            return
+        try:
+            canvas = tool.canvas()
+            if canvas is None or canvas.mapTool() is not tool:
+                return
+            alive = False
+            if prev is not None:
+                try:
+                    prev.canvas()
+                    alive = True
+                except RuntimeError:   # previous tool deleted meanwhile
+                    pass
+            if alive:
+                canvas.setMapTool(prev)
+            else:
+                canvas.unsetMapTool(tool)
+        except RuntimeError:           # canvas already gone (QGIS closing)
+            pass
+
+    def _on_pick_tool_deactivated(self):
+        """User chose another map tool: untick the button, keep their tool."""
+        try:
+            if self.pick_btn.isChecked():
+                self._prev_map_tool = None
+                self.pick_btn.blockSignals(True)
+                self.pick_btn.setChecked(False)
+                self.pick_btn.blockSignals(False)
+        except RuntimeError:
+            pass
+
+    def _remove_pick_tool(self):
+        """Restore the previous map tool and delete ours (cleanup/unload)."""
+        tool = self.pick_tool
+        if tool is None:
+            return
+        self._restore_previous_map_tool()
+        try:
+            tool.deactivated.disconnect(self._on_pick_tool_deactivated)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            tool.deleteLater()
+        except RuntimeError:
+            pass
+        self.pick_tool = None
+
+    def _nearest_feature_px(self, layer, pixel_pos, tolerance_px):
+        """(pixel distance, feature) of *layer*'s point nearest the screen
+        position, or None if none lies within *tolerance_px*.  Works in any
+        map CRS (AEQD included) by projecting each point to screen pixels."""
+        if not _layer_alive(layer):
+            return None
+        canvas = self.iface.mapCanvas()
+        settings = canvas.mapSettings()
+        m2p = settings.mapToPixel()
+        xf = QgsCoordinateTransform(layer.crs(), settings.destinationCrs(),
+                                    QgsProject.instance())
+        best = None
+        for f in layer.getFeatures():
+            g = f.geometry()
+            if g is None or g.isEmpty():
+                continue
+            try:
+                px = m2p.transform(xf.transform(g.asPoint()))
+            except QgsCsException:
+                continue
+            d = math.hypot(px.x() - pixel_pos.x(), px.y() - pixel_pos.y())
+            if d <= tolerance_px and (best is None or d < best[0]):
+                best = (d, QgsFeature(f))
+        return best
+
+    def _spot_row_for_feature(self, feat):
+        """Table row showing the same spot as the spots-layer feature."""
+        call, freq = _text(feat["callsign"]), _text(feat["freq_khz"])
+        pt = feat.geometry().asPoint()
+        for row in range(self.spots_table.rowCount()):
+            c, f = self.spots_table.item(row, 0), self.spots_table.item(row, 1)
+            if c is None or f is None or c.text() != call or f.text() != freq:
+                continue
+            coords = c.data(Qt.UserRole)
+            if coords is None or (abs(coords[0] - pt.y()) < 1e-6
+                                  and abs(coords[1] - pt.x()) < 1e-6):
+                return row
+        return -1
+
+    def pick_at(self, pixel_pos, tolerance_px=PICK_TOLERANCE_PX):
+        """Handle a map click at screen position *pixel_pos*.
+
+        Nearest spot within the tolerance: select its table row and do what a
+        double-click on that row does.  Otherwise the nearest logged QSO: show
+        its heading and draw the beam.  Returns "spot", "qso" or None.
+        """
+        hit = self._nearest_feature_px(self.spots_layer, pixel_pos, tolerance_px)
+        if hit is not None:
+            row = self._spot_row_for_feature(hit[1])
+            if row >= 0:
+                self.spots_table.selectRow(row)
+                self.spots_table.scrollToItem(self.spots_table.item(row, 0))
+                self.on_spot_double_clicked(row, 0)
+                self.spots_status.setText(
+                    f"Picked {self.spots_table.item(row, 0).text()} on the map."
+                )
+                return "spot"
+
+        hit = self._nearest_feature_px(self.qso_layer, pixel_pos, tolerance_px)
+        if hit is not None:
+            feat = hit[1]
+            call, grid = _text(feat["callsign"]), _text(feat["grid"])
+            target = feat.geometry().asPoint()
+            home_pt = self._get_home_point()
+            if home_pt is None:
+                self.log_status.setText("❌ Set your Home QTH to get a beam heading.")
+                return "qso"
+            sp, lp, dist = self._bearing_and_distance(home_pt, target)
+            self._highlight_beam_to(target, call)
+            msg = (f"QSO {call} ({grid}): SP {sp:05.1f}°  |  LP {lp:05.1f}°  |  "
+                   f"{dist:,.0f} km")
+            self.log_status.setText(msg)
+            self.spots_status.setText(msg)
+            return "qso"
+
+        self.spots_status.setText(
+            f"No spot within {tolerance_px} pixels of the click — zoom in or click closer."
+        )
+        return None
+
+    # -----------------------------------------------------------------------
     # Grey line / sun position
     # -----------------------------------------------------------------------
 
@@ -1692,18 +1909,110 @@ class HamLoggerDockWidget(QDockWidget):
         ring.append(ring[0])
         return QgsGeometry.fromPolygonXY([ring])
 
-    def update_greyline(self):
-        """Recompute and render the night polygon + subsolar point."""
+    # Outer edge of the AEQD world disc used for the night shading: just short
+    # of the antipode (at least ~20,004 km away on the ellipsoid), because the
+    # antipode itself maps to the whole rim and cannot be projected.  The rim
+    # is drawn as a plain circle in AEQD metres (radius = true distance), which
+    # avoids geodesics that overshoot the antipode and twist the ring.
+    AEQD_EDGE_M = 19_960_000.0
+
+    def _build_night_polygon_aeqd(self, sub_lat, sub_lon, crs, step_deg=1):
+        """
+        Night hemisphere as a polygon in the azimuthal equidistant *crs*.
+
+        The EPSG:4326 polygon from _build_night_polygon() cannot simply be
+        reprojected into AEQD: its closing edges run along the antimeridian
+        and a pole, which AEQD turns into a zero-width slit and a point, so
+        the projected ring is just the terminator curve.  QGIS then fills
+        the inside of that curve — the side containing the map centre —
+        whatever the time of day.  When the home QTH is in daylight that is
+        the day side, i.e. the shading appears reversed.
+
+        Here we work along each azimuth from the centre instead.  A great
+        circle leaving the centre crosses the terminator exactly once before
+        the antipode, at angular distance d where
+            cos(d)·(h·s) + sin(d)·(t·s) = 0
+        (h = centre, t = direction of travel, s = subsolar point, as unit
+        vectors).  If the centre is at night the night side is everything
+        nearer than d: a simple polygon.  If the centre is in daylight the
+        night side is everything beyond d out to the antipode, which AEQD
+        draws as the rim of the world disc: a ring with a hole.
+        """
+        centre = _aeqd_centre(crs)
+        if centre is None:
+            return None
+        lat0, lon0 = centre
+        la0, lo0 = math.radians(lat0), math.radians(lon0)
+        h = _unit_vec(lat0, lon0)
+        north = (-math.sin(la0) * math.cos(lo0), -math.sin(la0) * math.sin(lo0),
+                 math.cos(la0))
+        east = (-math.sin(lo0), math.cos(lo0), 0.0)
+        s = _unit_vec(sub_lat, sub_lon)
+        h_s = _dot(h, s)                  # > 0: centre is in daylight
+        max_d = math.pi - 0.01            # stay clear of the antipode itself
+        max_r = self.AEQD_EDGE_M - 30_000.0
+
+        xf = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"),
+                                    crs, QgsProject.instance())
+        terminator = []
+        for az_deg in range(0, 360, step_deg):
+            az = math.radians(az_deg)
+            t = tuple(math.cos(az) * n + math.sin(az) * e for n, e in zip(north, east))
+            d = math.atan2(h_s, -_dot(t, s)) % math.pi
+            d = min(d, max_d)
+            p = tuple(math.cos(d) * hc + math.sin(d) * tc for hc, tc in zip(h, t))
+            lat = math.degrees(math.asin(max(-1.0, min(1.0, p[2]))))
+            lon = math.degrees(math.atan2(p[1], p[0]))
+            try:
+                tp = xf.transform(QgsPointXY(lon, lat))
+                # In AEQD the radius is the true distance, so the rim is a
+                # circle of AEQD_EDGE_M; keep the terminator just inside it
+                # (spherical vs ellipsoidal distances differ by a few km).
+                r = math.hypot(tp.x(), tp.y())
+                if r > max_r:
+                    tp = QgsPointXY(tp.x() * max_r / r, tp.y() * max_r / r)
+                terminator.append(tp)
+            except QgsCsException:
+                continue
+        if len(terminator) < 3:
+            return None
+        terminator.append(terminator[0])
+        if h_s > 0.0:
+            rim = [QgsPointXY(self.AEQD_EDGE_M * math.sin(math.radians(a)),
+                              self.AEQD_EDGE_M * math.cos(math.radians(a)))
+                   for a in range(0, 360, step_deg)]
+            rim.append(rim[0])
+            return QgsGeometry.fromPolygonXY([rim, terminator])
+        return QgsGeometry.fromPolygonXY([terminator])
+
+    def update_greyline(self, dt_utc=None):
+        """Recompute and render the night polygon + subsolar point.
+
+        In an AEQD project the night polygon is built directly in that CRS
+        (see _build_night_polygon_aeqd) and the layer CRS is set to match;
+        otherwise it is an EPSG:4326 polygon reprojected on the fly as usual.
+        """
         self._ensure_greyline_layers()
-        now_utc = datetime.now(timezone.utc)
+        now_utc = dt_utc or datetime.now(timezone.utc)
         utc_str = now_utc.strftime("%Y-%m-%d %H:%MZ")
         sub_lat, sub_lon = self._compute_subsolar_point(now_utc)
+
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+        project_crs = QgsProject.instance().crs()
+        night_geom, night_crs = None, wgs84
+        if _aeqd_centre(project_crs) is not None:
+            night_geom = self._build_night_polygon_aeqd(sub_lat, sub_lon, project_crs)
+            night_crs = project_crs
+        if night_geom is None:
+            night_geom, night_crs = self._build_night_polygon(sub_lat, sub_lon), wgs84
 
         # Night hemisphere polygon
         n_pr = self.night_layer.dataProvider()
         n_pr.truncate()
+        if self.night_layer.crs() != night_crs:
+            self.night_layer.setCrs(night_crs)
         night_feat = QgsFeature(self.night_layer.fields())
-        night_feat.setGeometry(self._build_night_polygon(sub_lat, sub_lon))
+        night_feat.setGeometry(night_geom)
         night_feat.setAttributes([utc_str])
         n_pr.addFeature(night_feat)
         self.night_layer.updateExtents()
@@ -1729,6 +2038,15 @@ class HamLoggerDockWidget(QDockWidget):
             self.greyline_btn.setChecked(False)   # → toggle_greyline(False)
             return
         self.update_greyline()
+
+    def _on_project_crs_changed(self):
+        """Rebuild the grey line for the new map CRS (AEQD needs its own polygon)."""
+        try:
+            if (self.greyline_btn.isChecked() and _layer_alive(self.night_layer)
+                    and _layer_alive(self.sun_layer)):
+                self.update_greyline()
+        except RuntimeError:   # widget already destroyed
+            pass
 
     def _on_project_cleared(self):
         """New/opened project: drop stale layer refs and reset map toggles."""
@@ -1859,10 +2177,13 @@ class HamLoggerDockWidget(QDockWidget):
             QgsProject.instance().cleared.disconnect(self._on_project_cleared)
         except (TypeError, RuntimeError):
             pass
-        try:
-            QgsProject.instance().layersRemoved.disconnect(self._on_layers_removed)
-        except (TypeError, RuntimeError):
-            pass
+        for sig, slot in ((QgsProject.instance().layersRemoved, self._on_layers_removed),
+                          (QgsProject.instance().crsChanged, self._on_project_crs_changed)):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        self._remove_pick_tool()
         # abort() emits finished() synchronously, which would re-enter
         # _on_feed_reply; detach every reply first so it is ignored.
         replies, self._replies = self._replies, {}

@@ -16,7 +16,9 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
 - Beam heading readout: short path / long path bearing and distance.
 - Azimuthal equidistant (AEQD) projection toggle centred on your QTH.
 - Geodesic distance rings (1000, 2500, 5000, 10000, 15000 km).
-- Grey line (solar terminator) overlay with sun position, refreshed every minute.
+- Grey line (solar terminator) overlay with sun position, refreshed every minute. It is drawn correctly in the AEQD
+  projection too (the night side, out to your antipode at the edge of the map, is shaded) and redrawn when you switch
+  projection.
 - Live Spots tab: tick the sources you want (remembered between sessions):
 
   | Source | Where from | Position | On by default |
@@ -32,6 +34,8 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
   2 minutes, in one combined request, as its terms of use ask. The same station on the same frequency from two sources
   is shown once, preferring the programme feed's exact position. Each spot shows SP/LP heading, distance, source and
   reference; hover for comment, time and spotter. Select a spot to highlight its beam; double-click to prefill the log
-  (with a warning if the grid is only approximate). A feed that gets no answer within 20 s is cancelled; a feed that
+  (with a warning if the grid is only approximate). Or tick **Pick spot on map** and click a spot on the map: it does
+  the same as double-clicking it in the table and selects its row (the nearest spot within 10 pixels is chosen; it works
+  in AEQD too). Clicking a QSO point shows that contact's beam. Untick the button to return to your previous map tool. A feed that gets no answer within 20 s is cancelled; a feed that
   fails keeps its previous spots while the others update. SOTA comes via Spothole because the SOTA API asks each
   application developer to register with SOTA first.
