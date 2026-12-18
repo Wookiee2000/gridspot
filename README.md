@@ -91,3 +91,62 @@ On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
 - For dupes the callsign is compared exactly as logged (ignoring case and spaces), so G4ABC/P is *not* a dupe of
   G4ABC — contest rules normally treat a portable station as a different station.
 - The contest settings are remembered between sessions; untick Contest mode when the contest is over.
+- **Exchange**: while Contest mode is on, Quick Log shows **Exch Sent** and **Exch Rcvd** for the contest exchange
+  (serial number, locator, county code and so on). With **Auto serial** ticked (the default) Exch Sent holds the
+  next serial number — 001, 002, … counted from the QSOs logged since the contest start — and moves on after each
+  QSO; untick it to type a fixed exchange such as your locator. Exch Rcvd is cleared after each QSO. Both are
+  stored upper-case, shown in the Log tab, and written to ADIF as `STX`/`SRX` (numbers) and
+  `STX_STRING`/`SRX_STRING` (as logged); ADIF import reads them back. Outside contest mode they are hidden and not
+  stored.
+
+## Exporting a Cabrillo log
+Contest organisers want logs in **Cabrillo 3.0** format. On the **Log** tab press **Export Cabrillo…** (Contest
+section). The dialog has:
+
+- **Header fields**: Callsign, Contest (free text with examples such as RSGB-80M-CC, ARRL-DX-CW, CQ-WW-SSB — use the
+  name in the contest rules), the seven **Category** choices with the values from the specification, Grid locator
+  (filled in from your Home QTH), Location, Club, Name, Address (one line per line, up to 6), Email, Operators,
+  Soapbox and an optional Claimed score. Everything you enter is remembered for next time.
+- **Period**: defaults to the contest start time from Contest mode until now; the line beside "Leave out dupes"
+  shows how many QSOs and dupes fall in it.
+- **Leave out dupes** (off by default): normally dupes are left in the log — the organisers' checking software
+  removes them without penalty, while a QSO you remove wrongly is lost. Tick it only if the rules ask for it.
+- **Save as**: by default `<CALL>_<CONTEST>.log` in the folder you last used (your home folder the first time).
+
+Ham Logger writes two files:
+
+- the **Cabrillo log** (`.log`): `START-OF-LOG: 3.0`, the header tags (`CREATED-BY: Ham Logger <version>`, contest,
+  callsign, categories and the rest), one `QSO:` line per contact in time order, then `END-OF-LOG:`.
+- the **dupe sheet** (`<name>_dupes.txt`): contest, callsign, period and dupe rule, then the calls worked on each
+  band (each band and mode, under the "per band and mode" rule) in alphabetical order with counts, then every dupe
+  with its time and the earlier QSO it duplicates. Dupes use the rule chosen in Contest mode.
+
+How the QSO lines are written (choices made for you):
+
+- Layout: the specification's general, contest-independent template —
+  `QSO: freq mo date time my-call rst-sent exch-sent call rst-rcvd exch-rcvd` — in its fixed columns (call 13
+  wide, RST 3, exchange 6). If no QSO in the period has an RST, or none has an exchange, that column is left out
+  of every line; a QSO missing a value the others have gets `-` so the columns stay in step, with a warning.
+- Frequency: in kHz (rounded to the nearest kHz) up to 30 MHz. If a QSO has no frequency, the band's designator is
+  used instead (1800, 3500, 7000, 14000, 21000, 28000 … — the specification allows the band for HF). 6 m and up
+  always use the band designator: 50, 70, 144, 222, 432, 902, 1.2G and so on.
+- Mode: CW → CW; SSB, USB, LSB and AM → PH; FM → FM; RTTY → RY; FT8, FT4, PSK31 and other data modes → DG. A QSO
+  with no mode is written as `??` with a warning — correct it before you submit.
+- Date `yyyy-mm-dd` and time `hhmm`, both UTC. QSOs in the period are those from the start minute to the end
+  minute inclusive.
+- Lines end with CR LF and the file is plain ASCII: accented letters are transliterated (Siân → Sian, Glyndŵr →
+  Glyndwr) and anything else becomes `?`, each with a warning. Callsigns keep only A–Z, 0–9 and `/`.
+- Contest names are upper-cased with spaces turned into `-`; a name with other characters, or over 32 characters,
+  gets a warning. Soapbox and Operators are wrapped onto several lines of up to 75 characters.
+
+After the export a summary shows the QSOs written, the dupes (included or left out), QSOs per band, both file paths
+and any warnings: missing frequency, missing exchange or RST, missing mode, non-ASCII text, or QSOs with no time.
+
+Check the log with the contest's own robot or checker before the deadline: Ham Logger writes the general template,
+and a few contests want their own exchange layout or extra header tags.
+
+### Logs made before v0.2.9
+v0.2.9 adds two text fields, `exch_sent` and `exch_rcvd`, to the QSO Log GeoPackage. An existing log gets them
+automatically the first time v0.2.9 opens it (a column is added through the data provider; nothing is copied or
+rewritten); the existing QSOs keep every value and simply have empty exchanges. v0.2.8 reads and writes fields by
+name and leaves the new ones empty, so going back to it should still work.

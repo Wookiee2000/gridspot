@@ -100,6 +100,8 @@ from .adif_utils import (
 )
 from . import spot_sources as ss
 from . import log_utils as lu
+from . import cabrillo as cab
+from .cabrillo_dialog import CabrilloExportDialog, TEXT_FIELDS as CAB_TEXT_FIELDS
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -142,6 +144,11 @@ SPOT_WORKED_COL = 9
 SETTINGS_CONTEST_ON_KEY = "ham_logger/contest_on"
 SETTINGS_CONTEST_START_KEY = "ham_logger/contest_start"
 SETTINGS_CONTEST_RULE_KEY = "ham_logger/contest_rule"
+SETTINGS_CONTEST_SERIAL_KEY = "ham_logger/contest_auto_serial"
+SETTINGS_CABRILLO_PREFIX = "ham_logger/cabrillo/"      # + header tag, e.g. CONTEST
+SETTINGS_CABRILLO_DIR_KEY = "ham_logger/cabrillo_dir"
+# Contest exchange fields (v0.2.9), added to older GeoPackages when missing
+QSO_EXCH_FIELDS = ["exch_sent", "exch_rcvd"]
 WORKED_DEBOUNCE_MS = 250    # pause after typing before the look-up runs
 LOG_SEARCH_DEBOUNCE_MS = 200
 LOG_ALL_BANDS = "All bands"
@@ -329,6 +336,9 @@ def _adif_record_values(rec):
         "rst_rcvd":     rec.get("RST_RCVD", ""),
         "grid":         grid,
         "comment":      rec.get("COMMENT", ""),
+        # contest exchange: the free-text form wins over the serial number
+        "exch_sent":    rec.get("STX_STRING", "") or rec.get("STX", ""),
+        "exch_rcvd":    rec.get("SRX_STRING", "") or rec.get("SRX", ""),
     }, coords
 
 
@@ -590,7 +600,8 @@ class SpotPickTool(QgsMapTool):
 LOG_COLUMNS = [
     ("UTC", "utc"), ("Callsign", "call"), ("Band", "band"), ("Mode", "mode"),
     ("Freq (kHz)", "freq"), ("Sent", "rst_sent"), ("Rcvd", "rst_rcvd"),
-    ("Grid", "grid"), ("Comment", "comment"),
+    ("Grid", "grid"), ("Exch sent", "exch_sent"), ("Exch rcvd", "exch_rcvd"),
+    ("Comment", "comment"),
 ]
 DUPE_ROW_COLOUR = QColor("#FFCDD2")
 SPOT_WORKED_TEXT = {lu.SPOT_NEW: "New", lu.SPOT_NEW_BAND: "New band",
@@ -607,7 +618,7 @@ def read_qso_records(gpkg_path, layer_name="qso_log"):
         return []
     from osgeo import gdal, ogr
     names = ("callsign", "utc_datetime", "band", "mode", "freq_khz",
-             "rst_sent", "rst_rcvd", "grid", "comment")
+             "rst_sent", "rst_rcvd", "grid", "comment", "exch_sent", "exch_rcvd")
     out = []
     with gdal.ExceptionMgr(useExceptions=True), ogr.ExceptionMgr(useExceptions=True):
         ds = gdal.OpenEx(gpkg_path, gdal.OF_VECTOR)
@@ -628,7 +639,7 @@ def read_qso_records(gpkg_path, layer_name="qso_log"):
                     lon, lat = g.GetX(), g.GetY()
                 out.append(lu.QsoRecord(f.GetFID(), v[1], lu.normalise_call(v[0]),
                                         v[2], v[3], v[4], v[5], v[6], v[7], v[8],
-                                        lon, lat))
+                                        lon, lat, v[9], v[10]))
         finally:
             ds = None
     return out
@@ -921,6 +932,30 @@ class HamLoggerDockWidget(QDockWidget):
 
         self.comment_edit = QLineEdit()
 
+        # Contest exchange (shown while Contest mode is on)
+        self.exch_sent_edit = QLineEdit()
+        self.exch_sent_edit.setPlaceholderText("e.g. 001 or IO91")
+        self.exch_sent_edit.setToolTip("Exchange you send (serial number, locator, "
+                                       "zone…), saved with the QSO for Cabrillo export")
+        self.exch_auto_check = QCheckBox("Auto serial")
+        self.exch_auto_check.setToolTip(
+            "Fill in the next serial number (001, 002, …) counted from the QSOs "
+            "since the contest start")
+        self.exch_auto_check.setChecked(
+            self.settings.value(SETTINGS_CONTEST_SERIAL_KEY, True, type=bool))
+        self.exch_rcvd_edit = QLineEdit()
+        self.exch_rcvd_edit.setPlaceholderText("exchange received")
+        self.exch_rcvd_edit.setToolTip("Exchange the other station sent you")
+        exch_sent_row = QWidget()
+        es_lay = QHBoxLayout(exch_sent_row)
+        es_lay.setContentsMargins(0, 0, 0, 0)
+        es_lay.addWidget(self.exch_sent_edit, 1)
+        es_lay.addWidget(self.exch_auto_check)
+        self.exch_sent_label = QLabel("Exch Sent:")
+        self.exch_rcvd_label = QLabel("Exch Rcvd:")
+        self._exch_widgets = (self.exch_sent_label, exch_sent_row,
+                              self.exch_rcvd_label, self.exch_rcvd_edit)
+
         form.addRow("Home QTH:", qth_row)
         form.addRow("", self.home_qth_info)
         form.addRow("Callsign:", self.callsign_edit)
@@ -931,6 +966,8 @@ class HamLoggerDockWidget(QDockWidget):
         form.addRow("Mode:", self.mode_combo)
         form.addRow("RST Sent:", self.rst_sent_edit)
         form.addRow("RST Rcvd:", self.rst_rcvd_edit)
+        form.addRow(self.exch_sent_label, exch_sent_row)
+        form.addRow(self.exch_rcvd_label, self.exch_rcvd_edit)
         form.addRow("Grid:", self.grid_edit)
         form.addRow("Beam:", self.beam_label)
         form.addRow("Comment:", self.comment_edit)
@@ -1128,6 +1165,12 @@ class HamLoggerDockWidget(QDockWidget):
         contest_form.addRow(self.contest_check)
         contest_form.addRow("Start:", start_row)
         contest_form.addRow("Dupe rule:", self.contest_rule_combo)
+        self.export_cabrillo_btn = QPushButton("Export Cabrillo…")
+        self.export_cabrillo_btn.setToolTip(
+            "Write the QSOs in the contest period as a Cabrillo 3.0 log for the "
+            "contest organisers, with a dupe sheet alongside")
+        self.export_cabrillo_btn.clicked.connect(self.export_cabrillo)
+        contest_form.addRow("", self.export_cabrillo_btn)
 
         # Search and filters
         self.log_search_edit = QLineEdit()
@@ -1196,7 +1239,10 @@ class HamLoggerDockWidget(QDockWidget):
         self.contest_start_edit.dateTimeChanged.connect(self._on_contest_settings_changed)
         self.contest_rule_combo.currentIndexChanged.connect(self._on_contest_settings_changed)
         self.contest_now_btn.clicked.connect(self._set_contest_start_now)
+        self.exch_auto_check.toggled.connect(self._on_auto_serial_toggled)
         self._update_contest_widgets()
+        if self.is_contest_on():        # first serial once the panel is up
+            QTimer.singleShot(0, self._refresh_serial)
         return tab
 
     # -----------------------------------------------------------------------
@@ -1210,6 +1256,7 @@ class HamLoggerDockWidget(QDockWidget):
         existing = _find_role_layer("qso_log")
         if existing is not None:
             self.qso_layer = existing
+            self._add_missing_qso_fields(existing)
             return existing
 
         gpkg_path = os.path.join(
@@ -1229,7 +1276,7 @@ class HamLoggerDockWidget(QDockWidget):
                 QgsField("rst_rcvd",    QVariant.String),
                 QgsField("grid",        QVariant.String),
                 QgsField("comment",     QVariant.String),
-            ])
+            ] + [QgsField(n, QVariant.String) for n in QSO_EXCH_FIELDS])
             mem.updateFields()
             opts = QgsVectorFileWriter.SaveVectorOptions()
             opts.driverName = "GPKG"
@@ -1247,8 +1294,26 @@ class HamLoggerDockWidget(QDockWidget):
         if not layer.isValid():
             self.qso_layer = None
             return None
+        self._add_missing_qso_fields(layer)
         self.qso_layer = _register_layer(layer, "qso_log")
         return self.qso_layer
+
+    def _add_missing_qso_fields(self, layer):
+        """Logs made before v0.2.9 have no contest-exchange columns: add them
+        (ALTER TABLE … ADD COLUMN through the provider, so existing rows keep
+        every value and get NULL here).  Returns the names added."""
+        missing = [n for n in QSO_EXCH_FIELDS if layer.fields().indexFromName(n) < 0]
+        if not missing:
+            return []
+        ok = layer.dataProvider().addAttributes(
+            [QgsField(n, QVariant.String) for n in missing])
+        layer.updateFields()
+        if not ok:
+            self.log_status.setText(
+                "⚠ Could not add the contest exchange fields to the QSO log "
+                f"({self._provider_error(layer)}); exchanges will not be saved.")
+            return []
+        return missing
 
     def _ensure_paths_layer(self):
         """Return the in-memory great-circle QSO paths layer, creating it if needed."""
@@ -1741,6 +1806,10 @@ class HamLoggerDockWidget(QDockWidget):
             return
 
         utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._add_missing_qso_fields(layer)
+        contest = self.is_contest_on()
+        exch_sent = self.exch_sent_edit.text().strip().upper() if contest else ""
+        exch_rcvd = self.exch_rcvd_edit.text().strip().upper() if contest else ""
 
         feat = self._new_qso_feature(layer, target_pt, {
             "callsign":     callsign,
@@ -1752,6 +1821,8 @@ class HamLoggerDockWidget(QDockWidget):
             "rst_rcvd":     self.rst_rcvd_edit.text().strip(),
             "grid":         grid,
             "comment":      self.comment_edit.text().strip(),
+            "exch_sent":    exch_sent,
+            "exch_rcvd":    exch_rcvd,
         })
         if not layer.dataProvider().addFeature(feat):
             err = self._provider_error(layer)
@@ -1765,7 +1836,7 @@ class HamLoggerDockWidget(QDockWidget):
         self._add_logged_record(lu.QsoRecord(
             feat.id(), utc_now, callsign, band, mode, self.freq_edit.text().strip(),
             self.rst_sent_edit.text().strip(), self.rst_rcvd_edit.text().strip(),
-            grid, self.comment_edit.text().strip(), lon, lat))
+            grid, self.comment_edit.text().strip(), lon, lat, exch_sent, exch_rcvd))
 
         # Add great-circle path
         home_pt = self._get_home_point()
@@ -1785,6 +1856,9 @@ class HamLoggerDockWidget(QDockWidget):
             f"✔ Logged {callsign} ({grid}) at {utc_now}{dupe_note}{no_path_note}")
         self.callsign_edit.clear()
         self.comment_edit.clear()
+        if contest:
+            self.exch_rcvd_edit.clear()
+            self._refresh_serial()
         self._update_beam_readout()
 
     # -----------------------------------------------------------------------
@@ -1844,6 +1918,7 @@ class HamLoggerDockWidget(QDockWidget):
         self.apply_log_filter()
         self.update_worked_indicator()
         self._refresh_spot_worked_markers()
+        self._refresh_serial()
         return len(records)
 
     def _add_logged_record(self, rec):
@@ -1953,6 +2028,130 @@ class HamLoggerDockWidget(QDockWidget):
         self._update_contest_widgets()
         self._on_contest_settings_changed()
 
+    def _refresh_serial(self):
+        """Auto serial: put the next serial number in Exch Sent."""
+        if self.is_contest_on() and self.exch_auto_check.isChecked():
+            self.exch_sent_edit.setText(
+                lu.next_serial(self._all_records(), self.contest_start_utc()))
+
+    def _all_records(self):
+        if self._log_index is None:
+            self.refresh_log()
+        return self.log_model.records
+
+    def _on_auto_serial_toggled(self, on):
+        self.settings.setValue(SETTINGS_CONTEST_SERIAL_KEY, bool(on))
+        if on:
+            self._refresh_serial()
+
+    # -- Cabrillo export ------------------------------------------------------
+
+    def _cabrillo_defaults(self):
+        """Header values for the export dialog: remembered values, with the
+        grid from the Home QTH and the categories' first choices as defaults."""
+        values = {}
+        for tag in [t for t, _l, _x in CAB_TEXT_FIELDS]:
+            values[tag] = self.settings.value(SETTINGS_CABRILLO_PREFIX + tag, "", type=str)
+        for tag, default in cab.CATEGORY_DEFAULTS.items():
+            key = SETTINGS_CABRILLO_PREFIX + tag
+            values[tag] = (self.settings.value(key, default, type=str)
+                           if self.settings.contains(key) else default)
+        coords = parse_location(self.home_qth_edit.text().strip())
+        if coords is not None:
+            qth = self.home_qth_edit.text().strip().upper()
+            values["GRID-LOCATOR"] = (qth if maidenhead_to_latlon(qth) is not None
+                                      else latlon_to_maidenhead(*coords)[:6])
+        return values
+
+    def _save_cabrillo_settings(self, header, path):
+        for tag, value in header.items():
+            self.settings.setValue(SETTINGS_CABRILLO_PREFIX + tag, value or "")
+        if path:
+            self.settings.setValue(SETTINGS_CABRILLO_DIR_KEY, os.path.dirname(path))
+
+    def _cabrillo_default_path(self, header):
+        folder = self.settings.value(SETTINGS_CABRILLO_DIR_KEY, "", type=str)
+        if not folder or not os.path.isdir(folder):
+            folder = os.path.expanduser("~")
+        parts = [cab.clean_call(header.get("CALLSIGN", "")).replace("/", "-"),
+                 cab.to_ascii(header.get("CONTEST", ""))[0].upper().replace(" ", "-")]
+        name = "_".join(p for p in parts if p) or "contest"
+        return os.path.join(folder, name + ".log")
+
+    def export_cabrillo(self):
+        """Log tab → Export Cabrillo…: dialog, then write the log and dupe sheet."""
+        if self.is_import_running():
+            self.log_status.setText(self._busy_msg("exporting a Cabrillo log"))
+            return None
+        records = self._all_records()
+        values = self._cabrillo_defaults()
+        start = self.contest_start_edit.dateTime().toUTC()
+        end = QDateTime.currentDateTimeUtc()
+        end = end.addSecs(60 - end.time().second())       # include this minute
+        rule = self.contest_rule()
+
+        def count(s, e):
+            period = cab.select_period(records, s, e)
+            return len(period), len(cab.dupe_entries(period, rule))
+
+        dlg = CabrilloExportDialog(self, values, start, end,
+                                   self.contest_rule_combo.currentText(),
+                                   self._cabrillo_default_path(values), count)
+        if dlg.exec_() != CabrilloExportDialog.Accepted:
+            return None
+        v = dlg.values()
+        self._save_cabrillo_settings(v["header"], v["path"])
+        return self.write_cabrillo(v)
+
+    def write_cabrillo(self, v):
+        """Write the Cabrillo log and dupe sheet for dialog values *v* and
+        show the summary.  Returns the ExportResult (None if nothing written)."""
+        title = "Ham Logger — Cabrillo export"
+        records = self._all_records()
+        rule = self.contest_rule()
+        result = cab.build_log(records, v["header"], v["start_utc"], v["end_utc"], rule,
+                               v["leave_out_dupes"], f"Ham Logger {_plugin_version()}")
+        period = cab.fmt_period(v["start_utc"], v["end_utc"])
+        if result.period_count == 0:
+            QMessageBox.warning(self, title, f"No QSOs in the period {period}: "
+                                "nothing was written.")
+            return None
+        path = v["path"]
+        sheet_path = cab.dupe_sheet_path(path)
+        sheet = cab.build_dupe_sheet(records, v["header"], v["start_utc"], v["end_utc"],
+                                     rule)
+        try:
+            with open(path, "w", encoding="ascii", newline="") as fh:
+                fh.write(result.text)
+            with open(sheet_path, "w", encoding="ascii", errors="replace",
+                      newline="") as fh:
+                fh.write(sheet)
+        except OSError as exc:
+            QMessageBox.critical(self, title, f"Could not write the Cabrillo log: {exc}")
+            return None
+
+        bands = " · ".join(f"{b} {n}" for b, n in sorted(
+            result.per_band.items(), key=lambda kv: cab.band_sort_key(kv[0])))
+        if result.dupes and v["leave_out_dupes"]:
+            dupe_text = f"{result.dupes} dupe{'s' if result.dupes != 1 else ''} left out"
+        elif result.dupes:
+            dupe_text = (f"{result.dupes} dupe{'s' if result.dupes != 1 else ''} included; "
+                         "the organisers remove them")
+        else:
+            dupe_text = "no dupes"
+        lines = [f"Wrote {result.written} QSO{'' if result.written == 1 else 's'} "
+                 f"({dupe_text}) for {period}.",
+                 f"Per band: {bands}",
+                 "", "Files:", f"  {path}", f"  {sheet_path}"]
+        if result.warnings:
+            lines += ["", "Warnings:"] + [f"  • {w}" for w in result.warnings]
+        text = "\n".join(lines)
+        self.log_status.setText(f"✔ Cabrillo log written: {os.path.basename(path)} "
+                                f"({result.written} QSOs).")
+        (QMessageBox.warning if result.warnings else QMessageBox.information)(
+            self, title, text)
+        return result
+
     def _set_contest_start_now(self):
         self.contest_start_edit.setDateTime(QDateTime.currentDateTimeUtc())
 
@@ -1961,6 +2160,8 @@ class HamLoggerDockWidget(QDockWidget):
         for w in (self.contest_start_edit, self.contest_now_btn,
                   self.contest_rule_combo, self.log_dupes_check):
             w.setEnabled(on)
+        for w in self._exch_widgets:
+            w.setVisible(on)
         if not on and self.log_dupes_check.isChecked():
             self.log_dupes_check.blockSignals(True)
             self.log_dupes_check.setChecked(False)
@@ -1972,6 +2173,8 @@ class HamLoggerDockWidget(QDockWidget):
                                self.contest_start_edit.dateTime().toUTC()
                                .toString(Qt.ISODate))
         self.settings.setValue(SETTINGS_CONTEST_RULE_KEY, self.contest_rule())
+        if self.is_contest_on():
+            self._refresh_serial()   # reads the log the first time
         if self._log_index is None:
             return               # nothing read yet: the first look-up computes dupes
         self.log_model.set_dupes(self._contest_dupes())
@@ -2238,6 +2441,7 @@ class HamLoggerDockWidget(QDockWidget):
 
         names = ["callsign", "utc_datetime", "freq_khz", "band", "mode",
                  "rst_sent", "rst_rcvd", "grid", "comment"]
+        names += [n for n in QSO_EXCH_FIELDS if layer.fields().indexFromName(n) >= 0]
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
         records = [
             {n: _text(f[n]) for n in names}   # NULL → "" (never "NULL" in ADIF)

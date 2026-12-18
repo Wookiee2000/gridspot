@@ -5,6 +5,7 @@ log_utils.py — pure-Python log matching for Ham Logger (no QGIS imports).
   • LogIndex                   — "worked before" look-ups over the whole log
   • find_dupes / dupe_of       — contest dupe rules since a start time
   • filter_rows / sort_rows    — the Log tab's search, filters and sorting
+  • next_serial                — contest serial number to send next
 
 Design choices (also in README.md):
   • "Worked before" compares the base call: G4ABC, G4ABC/P, G4ABC/M and
@@ -21,7 +22,9 @@ from collections import namedtuple
 
 QsoRecord = namedtuple(
     "QsoRecord",
-    "fid utc call band mode freq rst_sent rst_rcvd grid comment lon lat",
+    "fid utc call band mode freq rst_sent rst_rcvd grid comment lon lat "
+    "exch_sent exch_rcvd",
+    defaults=("", ""),        # contest exchange (v0.2.9); older code passes 12 values
 )
 
 RULE_BAND = "band"
@@ -255,6 +258,8 @@ SORT_KEYS = {
     "rst_rcvd": lambda r: r.rst_rcvd or "",
     "grid": lambda r: r.grid or "",
     "comment": lambda r: r.comment or "",
+    "exch_sent": lambda r: r.exch_sent or "",
+    "exch_rcvd": lambda r: r.exch_rcvd or "",
 }
 
 
@@ -267,3 +272,15 @@ def sort_rows(records, field, descending=False):
     if field != "utc":
         idx.sort(key=lambda i: key(records[i]), reverse=descending)
     return idx
+
+
+def next_serial(records, start_utc="", width=3):
+    """Serial number to send next in a contest: one more than the highest
+    all-digit 'Exch sent' since *start_utc*, zero-padded to *width*
+    ('001' for the first QSO; '1000' after '999')."""
+    top = 0
+    for r in records:
+        sent = str(r.exch_sent or "").strip()
+        if sent.isdigit() and r.utc and (not start_utc or r.utc >= start_utc):
+            top = max(top, int(sent))
+    return str(top + 1).zfill(width)

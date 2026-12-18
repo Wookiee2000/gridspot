@@ -186,7 +186,7 @@ def format_adif(records, program_id="QGIS Ham Logger"):
     """
     Serialize a list of QSO dicts (using plugin field names) to ADIF 3.1.4 text.
     Expected keys per record: callsign, utc_datetime, freq_khz, band, mode,
-    rst_sent, rst_rcvd, grid, comment.
+    rst_sent, rst_rcvd, grid, comment; optional exch_sent, exch_rcvd.
     """
     now_str = datetime.now(timezone.utc).strftime("%Y%m%d %H%M%S")
     lines = [
@@ -227,6 +227,13 @@ def format_adif(records, program_id="QGIS Ham Logger"):
             _fmt_tag("GRIDSQUARE", rec.get("grid")),
             _fmt_tag("COMMENT",   rec.get("comment")),
         ]
+        # Contest exchange: STX/SRX are ADIF integers (serial numbers); the
+        # _STRING forms carry the exchange exactly as logged ("001", "IO91").
+        for tag, key in (("STX", "exch_sent"), ("SRX", "exch_rcvd")):
+            value = str(rec.get(key) or "").strip()
+            if value.isdigit():
+                tags.append(_fmt_tag(tag, str(int(value))))
+            tags.append(_fmt_tag(f"{tag}_STRING", value))
         line = " ".join(t for t in tags if t)
         if line:
             lines.append(f"{line} <EOR>")
