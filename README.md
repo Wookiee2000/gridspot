@@ -157,8 +157,30 @@ Notes on the RSGB presets (v0.2.11; all rules checked on 2026-12-18 against the 
   uses once per band (the contest is CW only). Check the rules if in doubt.
 - **AFS**: all entries are Assisted (the dialog starts with CATEGORY-ASSISTED: ASSISTED); fill in **CLUB:** with your
   society's name in the export dialog.
-- **IOTA**: Ham Logger does not write the IOTA-only header lines (IOTA-ISLAND-NAME, CATEGORY-LOCATION, CATEGORY-TIME,
-  CATEGORY-OVERLAY). Choose them in the RSGB log robot's dialogue when you upload, which sets the header for you.
+- **IOTA header lines** (from v0.2.13): with the RSGB IOTA preset, the export dialog shows an **IOTA header lines**
+  group and the export writes the IOTA-only header lines itself. Only tags and values the RSGB documents are used
+  (checked 2026-12-18 on the [RSGB Cabrillo page](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml),
+  "RSGB IOTA Contest" notes 1–9, and the [2026 rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=iota)):
+
+  | Dialog field | Header line | Values |
+  | --- | --- | --- |
+  | Station | `CATEGORY-LOCATION:` | `NON-DXPEDITION` (island station – fixed), `DXPEDITION` (island station – DXpedition), `WORLD` |
+  | Island name | `IOTA-ISLAND-NAME:` | the island's name, e.g. `Great Britain`; left out for World stations (RSGB note 1) |
+  | Operating time | `CATEGORY-TIME:` | `24-HOURS` or `12-HOURS` (RSGB note 8) |
+  | Newcomer | `CATEGORY-OVERLAY:` | `NEWCOMER`, only when ticked (RSGB note 6; single operators licensed under 3 years) |
+
+  CATEGORY-OPERATOR, -ASSISTED, -MODE and -POWER come from the usual Category choices. If **Location** is empty, it is
+  filled in with the island name, as the [WWROF Cabrillo header spec](https://wwrof.org/cabrillo/cabrillo-v3-header/)
+  asks for RSGB-IOTA ("includes Island Name (not IOTA reference number)"). The **IOTA reference** has no header tag in
+  any official source: it is sent in the QSO lines (Exch Sent, `001 EU-005`; `------` for World stations, see the
+  [templates](https://www.rsgbcc.org/hf/formats/templates.shtml)). The dialog's reference field is filled in from the
+  preset's Exch Sent and is used to check that every QSO sends it. An island station with no reference gets a
+  warning with **Export anyway** / **Cancel**. Values are remembered for next time.
+
+  **Still chosen on the RSGB upload page**: the multi-operator categories **MULTI-1** and **MULTI-2**. They need a
+  transmitter number (0 or 1) at the end of every QSO line, which Ham Logger does not record, so the export warns
+  when CATEGORY-OPERATOR is MULTI-OP. The RSGB page also says the header is overwritten by what you enter in the log
+  robot when you upload, so check the robot's dialogue.
 - Mixed-mode contests (1.8 MHz in February, IOTA) let you work a station once on CW and once on SSB on each band,
   hence per band and mode.
 
@@ -213,6 +235,8 @@ section). The dialog has:
   name in the contest rules), the seven **Category** choices with the values from the specification, Grid locator
   (filled in from your Home QTH), Location, Club, Name, Address (one line per line, up to 6), Email, Operators,
   Soapbox and an optional Claimed score. Everything you enter is remembered for next time.
+- **IOTA header lines** (RSGB IOTA preset only, while Contest is RSGB-IOTA): station type, island name, IOTA reference,
+  operating time and Newcomer — see "IOTA header lines" under Contest presets.
 - **Period**: defaults to the contest start time from Contest mode until now; the line beside "Leave out dupes"
   shows how many QSOs and dupes fall in it.
 - **Leave out dupes** (off by default): normally dupes are left in the log — the organisers' checking software

@@ -148,6 +148,8 @@ SETTINGS_CONTEST_START_KEY = "ham_logger/contest_start"
 SETTINGS_CONTEST_RULE_KEY = "ham_logger/contest_rule"
 SETTINGS_CONTEST_SERIAL_KEY = "ham_logger/contest_auto_serial"
 SETTINGS_CABRILLO_PREFIX = "ham_logger/cabrillo/"      # + header tag, e.g. CONTEST
+SETTINGS_CABRILLO_IOTA_PREFIX = "ham_logger/cabrillo_iota/"   # + location, island_name...
+IOTA_PRESET = "rsgb_iota"
 SETTINGS_CABRILLO_DIR_KEY = "ham_logger/cabrillo_dir"
 SETTINGS_CONTEST_PRESET_KEY = "ham_logger/contest_preset"
 SETTINGS_PRESET_SENT_PREFIX = "ham_logger/contest_sent/"   # + preset key
@@ -2225,6 +2227,31 @@ class HamLoggerDockWidget(QDockWidget):
         values.update(p.get("categories", {}))
         return values
 
+    def _cabrillo_iota_defaults(self):
+        """Starting values for the export dialog's IOTA group (RSGB IOTA
+        preset only, else None): remembered values; the reference comes from
+        the preset's own fixed exchange (001 EU-005) when one is set."""
+        if self.contest_preset() != IOTA_PRESET:
+            return None
+        v = {}
+        for key, default in cab.IOTA_DEFAULTS.items():
+            full = SETTINGS_CABRILLO_IOTA_PREFIX + key
+            if self.settings.contains(full):
+                v[key] = self.settings.value(full, default,
+                                             type=bool if key == "newcomer" else str)
+        if self.is_contest_on():
+            self._remember_fixed_sent(IOTA_PRESET)      # Exch Sent as now typed
+        fixed = self._preset_sent_value(IOTA_PRESET).strip().upper()
+        if fixed and cp.check_iota_ref(fixed) is None:
+            v["reference"] = fixed
+            if "location" not in v:
+                v["location"] = "NON-DXPEDITION"
+        return cab.normalise_iota(v)
+
+    def _save_cabrillo_iota(self, iota):
+        for key, value in (iota or {}).items():
+            self.settings.setValue(SETTINGS_CABRILLO_IOTA_PREFIX + key, value)
+
     def _save_cabrillo_settings(self, header, path):
         for tag, value in header.items():
             self.settings.setValue(SETTINGS_CABRILLO_PREFIX + tag, value or "")
@@ -2258,11 +2285,13 @@ class HamLoggerDockWidget(QDockWidget):
 
         dlg = CabrilloExportDialog(self, values, start, end,
                                    self.contest_rule_combo.currentText(),
-                                   self._cabrillo_default_path(values), count)
+                                   self._cabrillo_default_path(values), count,
+                                   iota=self._cabrillo_iota_defaults())
         if dlg.exec_() != CabrilloExportDialog.Accepted:
             return None
         v = dlg.values()
         self._save_cabrillo_settings(v["header"], v["path"])
+        self._save_cabrillo_iota(v.get("iota"))
         return self.write_cabrillo(v)
 
     def write_cabrillo(self, v):
@@ -2276,7 +2305,9 @@ class HamLoggerDockWidget(QDockWidget):
                                v["leave_out_dupes"], f"Ham Logger {_plugin_version()}",
                                exch_tokens=p.get("exch_tokens", 1),
                                mode_codes=p.get("mode_codes"),
-                               exch_pad=p.get("exch_pad", "-"))
+                               exch_pad=p.get("exch_pad", "-"),
+                               iota=(v.get("iota") if self.contest_preset() == IOTA_PRESET
+                                     else None))
         period = cab.fmt_period(v["start_utc"], v["end_utc"])
         if result.period_count == 0:
             QMessageBox.warning(self, title, f"No QSOs in the period {period}: "

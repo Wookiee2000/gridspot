@@ -266,8 +266,10 @@ PRESETS = OrderedDict([
     # Reference"; "Mixed-Mode entrants may contact stations on both CW and
     # SSB on each band" → callsign per band and mode.  Cabrillo: RSGB-IOTA,
     # QSO line "599 0001 EU-005 … 599 0031 ------" ("------" = no reference).
-    # Island name, CATEGORY-LOCATION and CATEGORY-TIME are not written by
-    # Ham Logger (see README).
+    # From v0.2.13 the export dialog's IOTA group adds the IOTA-only header
+    # lines (IOTA-ISLAND-NAME, CATEGORY-LOCATION, CATEGORY-TIME,
+    # CATEGORY-OVERLAY: NEWCOMER) documented on the RSGB Cabrillo page; see
+    # cabrillo.py (IOTA_* constants) and README.
     # Sources checked 2026-12-18 (rules updated 10 February 2026):
     #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=iota
     #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
@@ -525,6 +527,18 @@ def _check_serial_power(t):
 
 def _check_serial_iota(t):
     return _serial_plus(t, _IOTA_REF.match, "an IOTA reference", "031 EU-005")
+
+
+def check_iota_ref(text):
+    """Gentle check of an IOTA reference on its own (export dialog): None if
+    it looks like EU-005 (or EU005), else a short message.  Never blocks."""
+    t = str(text or "").strip().upper()
+    if not t:
+        return "no IOTA reference given"
+    if _IOTA_REF.match(t):
+        return None
+    return ("an IOTA reference is a continent (%s) and three digits, e.g. EU-005"
+            % ", ".join(IOTA_CONTINENTS))
 
 
 CHECKS = {

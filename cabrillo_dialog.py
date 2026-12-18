@@ -19,6 +19,7 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -27,6 +28,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from . import cabrillo as cab
+from . import contest_presets as cp
 
 # (tag, label, tooltip) for the free-text header fields, in dialog order
 TEXT_FIELDS = [
@@ -48,6 +50,13 @@ TEXT_FIELDS = [
 ]
 MULTILINE = {"ADDRESS", "SOAPBOX"}
 DATETIME_FMT = "yyyy-MM-dd HH:mm 'UTC'"
+IOTA_CONTEST = "RSGB-IOTA"
+# IOTA group: CATEGORY-LOCATION values (RSGB Cabrillo page, IOTA note 2)
+IOTA_LOCATION_LABELS = [
+    ("NON-DXPEDITION", "Island station – fixed"),
+    ("DXPEDITION", "Island station – DXpedition"),
+    ("WORLD", "World station"),
+]
 
 
 def to_log_utc(dt):
@@ -57,9 +66,12 @@ def to_log_utc(dt):
 
 class CabrilloExportDialog(QDialog):
 
-    def __init__(self, parent, values, start, end, rule_label, path, count_fn=None):
+    def __init__(self, parent, values, start, end, rule_label, path, count_fn=None,
+                 iota=None):
         """*values*: header tag → text; *start*/*end*: QDateTime (UTC);
-        *count_fn(start_utc, end_utc)* → (QSOs, dupes) for the info line."""
+        *count_fn(start_utc, end_utc)* → (QSOs, dupes) for the info line;
+        *iota*: starting values for the IOTA group (RSGB IOTA preset only;
+        None = no IOTA group)."""
         super().__init__(parent)
         self.setWindowTitle("Ham Logger — Export Cabrillo log")
         self.count_fn = count_fn
@@ -97,6 +109,11 @@ class CabrilloExportDialog(QDialog):
                     form.addRow(f"Category {nice.lower()}:", c)
         self.combos["CATEGORY-TRANSMITTER"].setToolTip(
             "Required for multi-operator entries; '(not given)' leaves the tag out")
+        self.iota_enabled = iota is not None
+        self.iota_box = self._build_iota_group(iota)
+        form.addRow(self.iota_box)
+        self.edits["CONTEST"].editTextChanged.connect(self._update_iota_visible)
+        self._update_iota_visible()
 
         # Export options: below the scrolling header fields, always visible
         opts_box = QGroupBox("Export")
@@ -135,7 +152,7 @@ class CabrilloExportDialog(QDialog):
         note.setTextFormat(Qt.PlainText)
         opts.addRow("", note)
 
-        scroll = QScrollArea()
+        self.scroll = scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(form_widget)
@@ -161,6 +178,103 @@ class CabrilloExportDialog(QDialog):
         self.start_edit.dateTimeChanged.connect(self._update_count)
         self.end_edit.dateTimeChanged.connect(self._update_count)
         self._update_count()
+
+    def _build_iota_group(self, iota):
+        """Compact IOTA group: only the header lines the RSGB documents."""
+        v = cab.normalise_iota(iota)
+        box = QGroupBox("IOTA header lines")
+        box.setToolTip("Written for the RSGB IOTA Contest as the RSGB Cabrillo page "
+                       "documents (IOTA-ISLAND-NAME, CATEGORY-LOCATION, CATEGORY-TIME, "
+                       "CATEGORY-OVERLAY)")
+        f = QFormLayout(box)
+        f.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        self.iota_location_combo = QComboBox()
+        for data, label in IOTA_LOCATION_LABELS:
+            self.iota_location_combo.addItem(label, data)
+        self.iota_location_combo.setCurrentIndex(
+            max(0, self.iota_location_combo.findData(v["location"])))
+        self.iota_location_combo.setToolTip(
+            "CATEGORY-LOCATION: NON-DXPEDITION (island, fixed), DXPEDITION (island "
+            "reached only by boat or air, operators non-resident) or WORLD")
+        f.addRow("Station:", self.iota_location_combo)
+        self.iota_island_edit = QLineEdit(v["island_name"])
+        self.iota_island_edit.setPlaceholderText("e.g. Great Britain")
+        self.iota_island_edit.setToolTip(
+            "IOTA-ISLAND-NAME: the island's name, not its reference "
+            "(left out for World stations)")
+        f.addRow("Island name:", self.iota_island_edit)
+        self.iota_ref_edit = QLineEdit(v["reference"])
+        self.iota_ref_edit.setPlaceholderText("e.g. EU-005")
+        self.iota_ref_edit.setToolTip(
+            "Your IOTA reference. It has no header line: it is sent in the QSO "
+            "lines (Exch Sent, e.g. 001 EU-005); the export checks they match.")
+        self.iota_ref_hint = QLabel("")
+        self.iota_ref_hint.setStyleSheet("color: #B26A00;")
+        self.iota_ref_hint.setWordWrap(True)
+        f.addRow("IOTA reference:", self.iota_ref_edit)
+        f.addRow("", self.iota_ref_hint)
+        self.iota_time_combo = QComboBox()
+        for t in cab.IOTA_TIMES:
+            self.iota_time_combo.addItem(t.replace("-HOURS", " hours"), t)
+        self.iota_time_combo.setCurrentIndex(max(0, self.iota_time_combo.findData(v["time"])))
+        self.iota_time_combo.setToolTip("CATEGORY-TIME: 24-HOURS or 12-HOURS "
+                                        "(multi-operator entries: 24 hours)")
+        f.addRow("Operating time:", self.iota_time_combo)
+        self.iota_newcomer_check = QCheckBox("Newcomer (licensed under 3 years)")
+        self.iota_newcomer_check.setChecked(v["newcomer"])
+        self.iota_newcomer_check.setToolTip(
+            "CATEGORY-OVERLAY: NEWCOMER — single operators first licensed less than "
+            "3 years before the contest")
+        f.addRow("", self.iota_newcomer_check)
+        self.iota_location_combo.currentIndexChanged.connect(self._update_iota_fields)
+        self.iota_ref_edit.textChanged.connect(self._update_iota_hint)
+        self._update_iota_fields()
+        return box
+
+    def iota_active(self):
+        """IOTA group in use: RSGB IOTA preset and the contest still RSGB-IOTA."""
+        return self.iota_enabled and self.text("CONTEST").upper() == IOTA_CONTEST
+
+    def _update_iota_visible(self, *_a):
+        self.iota_box.setVisible(self.iota_active())
+
+    def _update_iota_fields(self, *_a):
+        island = self.iota_location_combo.currentData() != "WORLD"
+        self.iota_island_edit.setEnabled(island)
+        self.iota_ref_edit.setEnabled(island)
+        self._update_iota_hint()
+
+    def _update_iota_hint(self, *_a):
+        ref = self.iota_ref_edit.text().strip()
+        island = self.iota_location_combo.currentData() != "WORLD"
+        msg = cp.check_iota_ref(ref) if (island and ref) else None
+        self.iota_ref_hint.setText(f"Check: {msg}." if msg else "")
+        self.iota_ref_hint.setVisible(bool(msg))
+
+    def iota_values(self):
+        """IOTA group values, or None when it is not in use."""
+        if not self.iota_active():
+            return None
+        return cab.normalise_iota({
+            "location": self.iota_location_combo.currentData(),
+            "island_name": self.iota_island_edit.text(),
+            "reference": self.iota_ref_edit.text(),
+            "time": self.iota_time_combo.currentData(),
+            "newcomer": self.iota_newcomer_check.isChecked(),
+        })
+
+    def confirm_iota(self, warnings):
+        """Ask about doubtful IOTA values: True = export anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Ham Logger — IOTA header lines")
+        box.setText("\n".join(warnings))
+        box.setInformativeText("Export anyway?")
+        export_btn = box.addButton("Export anyway", QMessageBox.AcceptRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is export_btn
 
     def _dt_edit(self, dt):
         e = QDateTimeEdit()
@@ -199,7 +313,8 @@ class CabrilloExportDialog(QDialog):
                 "start_utc": to_log_utc(self.start_edit.dateTime()),
                 "end_utc": to_log_utc(self.end_edit.dateTime()),
                 "leave_out_dupes": self.dupes_check.isChecked(),
-                "path": self.output_path()}
+                "path": self.output_path(),
+                "iota": self.iota_values()}
 
     def output_path(self):
         p = self.path_edit.text().strip()
@@ -241,4 +356,9 @@ class CabrilloExportDialog(QDialog):
         if problems:
             self.error_label.setText(" ".join(problems))
             return
+        iota = self.iota_values()
+        if iota is not None:
+            warnings = cab.iota_warnings(iota, self.header())
+            if warnings and not self.confirm_iota(warnings):
+                return                      # Cancel: back to the dialog
         super().accept()

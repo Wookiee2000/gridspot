@@ -92,6 +92,30 @@ _TRANSLIT = {"ß": "ss", "æ": "ae", "Æ": "AE", "ø": "o", "Ø": "O", "œ": "oe
              "‚": "'", "“": '"', "”": '"', "„": '"', "–": "-", "—": "-",
              "…": "...", "€": "EUR", "£": "GBP", "°": " deg", "\u00a0": " "}
 
+# RSGB IOTA Contest: header lines the RSGB documents for RSGB-IOTA logs
+# (written only when build_log gets an *iota* dict, i.e. the RSGB IOTA preset).
+# Sources checked 2026-12-18:
+#   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+#     ("RSGB IOTA Contest" notes 1-9 and example log):
+#     1. "IOTA-ISLAND-NAME:" is omitted for WORLD stations.
+#     2. "CATEGORY-LOCATION: NON-DXPEDITION" for fixed island stations,
+#        "DXPEDITION" for island dxpeditions, "WORLD" for world stations.
+#     6. "CATEGORY-OVERLAY: NEWCOMER" if applicable.
+#     8. Single-operator entries: "CATEGORY-TIME: 12-HOURS" or "24-HOURS".
+#   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=iota
+#     (rule 4: Island Station - Fixed / - DXpedition, World Station; NEWCOMER
+#     overlay for single operators first licensed < 3 years; 12 or 24 hours)
+#   https://wwrof.org/cabrillo/cabrillo-v3-header/ (CATEGORY-TIME values;
+#     LOCATION "is required for RSGB-IOTA contest and includes Island Name
+#     (not IOTA reference number)"; tags may be in any order)
+# The island's IOTA reference has no header tag: it goes in the QSO lines'
+# sent exchange (templates.shtml: ex2 "aa-nnn", "------" for world stations).
+IOTA_LOCATIONS = ["NON-DXPEDITION", "DXPEDITION", "WORLD"]
+IOTA_TIMES = ["24-HOURS", "12-HOURS"]
+IOTA_OVERLAY = "NEWCOMER"
+IOTA_DEFAULTS = {"location": "WORLD", "island_name": "", "reference": "",
+                 "time": "24-HOURS", "newcomer": False}
+
 ExportResult = namedtuple(
     "ExportResult", "text written dupes per_band warnings skipped period_count")
 DupeEntry = namedtuple("DupeEntry", "qso original")
@@ -239,8 +263,30 @@ def fmt_period(start_utc, end_utc):
 # Header
 # ---------------------------------------------------------------------------
 
-def header_lines(header, created_by, warnings):
+def normalise_iota(iota):
+    """*iota* dict with every key, upper-case values and a known location."""
+    v = dict(IOTA_DEFAULTS)
+    v.update({k: val for k, val in (iota or {}).items() if k in IOTA_DEFAULTS})
+    v["location"] = str(v["location"] or "").strip().upper()
+    v["time"] = str(v["time"] or "").strip().upper()
+    v["island_name"] = str(v["island_name"] or "").strip()
+    v["reference"] = str(v["reference"] or "").strip().upper()
+    v["newcomer"] = bool(v["newcomer"])
+    return v
+
+
+def is_island(iota):
+    return normalise_iota(iota)["location"] in ("NON-DXPEDITION", "DXPEDITION")
+
+
+def _ref_key(ref):
+    """'EU-005' and 'EU005' compare equal."""
+    return str(ref or "").strip().upper().replace("-", "")
+
+
+def header_lines(header, created_by, warnings, iota=None):
     """Header tag lines (without START/END) from the *header* dict.
+    *iota* (RSGB IOTA preset only) adds the IOTA header lines.
     Problems are appended to *warnings*."""
     h = {k: str(v or "").strip() for k, v in (header or {}).items()}
     lines = []
@@ -265,13 +311,37 @@ def header_lines(header, created_by, warnings):
     if call != clean_call(call):
         warnings.append(f"CALLSIGN \"{call}\": only A-Z, 0-9 and / are allowed.")
     add("CALLSIGN", call)
-    add("LOCATION", text("LOCATION", h.get("LOCATION", "")))
+    iv = normalise_iota(iota) if iota is not None else None
+    island = ""
+    if iv is not None and iv["location"] != "WORLD":
+        island = text("IOTA-ISLAND-NAME", iv["island_name"])
+    location = text("LOCATION", h.get("LOCATION", ""))
+    if island and not location:
+        location = island           # WWROF: LOCATION = island name for RSGB-IOTA
+    elif island and location.upper() == "DX":
+        warnings.append("LOCATION is DX: for the RSGB IOTA the Cabrillo spec gives the "
+                        "island name there.")
+    add("LOCATION", location)
     add("GRID-LOCATOR", text("GRID-LOCATOR", h.get("GRID-LOCATOR", "")).upper())
+    if iv is not None:
+        add("IOTA-ISLAND-NAME", island)           # left out for World stations
+        loc = iv["location"]
+        if loc not in IOTA_LOCATIONS:
+            warnings.append(f"CATEGORY-LOCATION \"{loc}\" is not one of "
+                            f"{', '.join(IOTA_LOCATIONS)}.")
+        add("CATEGORY-LOCATION", loc)
     for tag, choices in CATEGORY_CHOICES.items():
         value = h.get(tag, CATEGORY_DEFAULTS[tag]).upper()
         if value and value not in choices:
             warnings.append(f"{tag} \"{value}\" is not a value from the spec.")
         add(tag, value)
+    if iv is not None:
+        if iv["newcomer"]:
+            add("CATEGORY-OVERLAY", IOTA_OVERLAY)
+        if iv["time"] and iv["time"] not in IOTA_TIMES:
+            warnings.append(f"CATEGORY-TIME \"{iv['time']}\" is not one of "
+                            f"{', '.join(IOTA_TIMES)}.")
+        add("CATEGORY-TIME", iv["time"])
     score = h.get("CLAIMED-SCORE", "").replace(",", "").replace(" ", "")
     if score and not score.isdigit():
         warnings.append(f"CLAIMED-SCORE \"{score}\" is not a whole number: left out.")
@@ -351,15 +421,57 @@ def _tokens(value, n, warnings_set, what, pad="-"):
     return parts + [pad] * (n - len(parts))
 
 
+def iota_warnings(iota, header=None):
+    """Gentle warnings for the IOTA group (never block the export)."""
+    iv = normalise_iota(iota)
+    out = []
+    if iv["location"] != "WORLD":
+        if not iv["reference"]:
+            out.append("Island station, but no IOTA reference is given: island "
+                       "stations send their reference (e.g. EU-005).")
+        elif not re.match(r"^(AF|AN|AS|EU|NA|OC|SA)-?\d{3}$", iv["reference"]):
+            out.append(f"IOTA reference \"{iv['reference']}\" does not look like "
+                       "EU-005 (continent and three digits).")
+        if not iv["island_name"]:
+            out.append("Island station, but no island name is given for "
+                       "IOTA-ISLAND-NAME.")
+    if iv["newcomer"] and str((header or {}).get("CATEGORY-OPERATOR", "")
+                              ).upper() not in ("", "SINGLE-OP"):
+        out.append("The NEWCOMER overlay is for single-operator entries only.")
+    if str((header or {}).get("CATEGORY-OPERATOR", "")).upper() == "MULTI-OP":
+        out.append("RSGB IOTA multi-operator entries are MULTI-1 or MULTI-2 with a "
+                   "transmitter number on every QSO line, which Ham Logger does not "
+                   "write: choose the category on the RSGB upload page.")
+    return out
+
+
+def iota_from_parsed(header, qsos):
+    """IOTA values read back from parse_log() output: header tags, plus the
+    reference most often sent in the QSO lines (field 8, after the serial)."""
+    def first(tag):
+        return (header.get(tag) or [""])[0]
+    refs = Counter(q[7] for q in qsos
+                   if len(q) > 7 and q[7].strip("-") and re.match(r"^[A-Z]{2}-?\d{3}$", q[7]))
+    return normalise_iota({
+        "location": first("CATEGORY-LOCATION"),
+        "island_name": first("IOTA-ISLAND-NAME"),
+        "time": first("CATEGORY-TIME"),
+        "newcomer": first("CATEGORY-OVERLAY").upper() == IOTA_OVERLAY,
+        "reference": refs.most_common(1)[0][0] if refs else "",
+    })
+
+
 def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
               leave_out_dupes=False, created_by="Ham Logger", exch_tokens=1,
-              mode_codes=None, exch_pad="-"):
+              mode_codes=None, exch_pad="-", iota=None):
     """Cabrillo text for the QSOs in [start_utc, end_utc].
 
     *exch_tokens*, *mode_codes* and *exch_pad* come from a contest preset:
     the number of space-separated exchange fields (CQ WW RTTY: 2, "14 DX"),
     mode code overrides (RSGB: PSK63 → PS) and the filler for a missing
     second field (RSGB-160: "--").  The defaults give the v0.2.9 output.
+    *iota* (RSGB IOTA preset only; see IOTA_DEFAULTS) adds the IOTA header
+    lines and checks the sent reference; None leaves the output unchanged.
 
     Returns ExportResult(text, written, dupes, per_band, warnings, skipped,
     period_count): *written* QSO lines, *dupes* = number of dupes in the
@@ -445,8 +557,23 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
         warnings.append(f"{no_time} QSO(s) in the log have no date/time and cannot be "
                         "exported.")
 
+    if iota is not None:
+        iv = normalise_iota(iota)
+        warnings.extend(iota_warnings(iv, header))
+        sent_refs = [(_tokens(r.exch_sent, 2, set(), "x") or ["", ""])[1] for r in rows]
+        if iv["location"] != "WORLD" and iv["reference"]:
+            n_other = sum(1 for ref in sent_refs if _ref_key(ref) != _ref_key(iv["reference"]))
+            if n_other:
+                warnings.append(f"{n_other} QSO(s) do not send your IOTA reference "
+                                f"{iv['reference']} in Exch Sent.")
+        elif iv["location"] == "WORLD":
+            n_ref = sum(1 for ref in sent_refs if ref.strip("-"))
+            if n_ref:
+                warnings.append(f"World station, but {n_ref} QSO(s) send an IOTA "
+                                "reference in Exch Sent.")
+
     out = [f"START-OF-LOG: {VERSION}"]
-    out += header_lines(header, created_by, warnings)
+    out += header_lines(header, created_by, warnings, iota)
     out += lines
     out.append("END-OF-LOG:")
     text = EOL.join(out) + EOL
