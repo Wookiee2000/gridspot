@@ -336,8 +336,9 @@ def _field(value, warnings_set, what):
     return v
 
 
-def _tokens(value, n, warnings_set, what):
-    """The exchange as exactly *n* fields: split on spaces, missing ones '-',
+def _tokens(value, n, warnings_set, what, pad="-"):
+    """The exchange as exactly *n* fields: split on spaces, missing ones
+    *pad* (RSGB: '--' for no district, '------' for no IOTA reference),
     extra ones joined to the last with '-'."""
     v, changed = to_ascii(str(value or "").strip().upper())
     if changed:
@@ -347,17 +348,18 @@ def _tokens(value, n, warnings_set, what):
         return []
     if len(parts) > n:
         parts = parts[:n - 1] + ["-".join(parts[n - 1:])]
-    return parts + ["-"] * (n - len(parts))
+    return parts + [pad] * (n - len(parts))
 
 
 def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
               leave_out_dupes=False, created_by="Ham Logger", exch_tokens=1,
-              mode_codes=None):
+              mode_codes=None, exch_pad="-"):
     """Cabrillo text for the QSOs in [start_utc, end_utc].
 
-    *exch_tokens* and *mode_codes* come from a contest preset: the number of
-    space-separated exchange fields (CQ WW RTTY: 2, "14 DX") and mode code
-    overrides (RSGB: PSK63 → PS).  The defaults give the v0.2.9 output.
+    *exch_tokens*, *mode_codes* and *exch_pad* come from a contest preset:
+    the number of space-separated exchange fields (CQ WW RTTY: 2, "14 DX"),
+    mode code overrides (RSGB: PSK63 → PS) and the filler for a missing
+    second field (RSGB-160: "--").  The defaults give the v0.2.9 output.
 
     Returns ExportResult(text, written, dupes, per_band, warnings, skipped,
     period_count): *written* QSO lines, *dupes* = number of dupes in the
@@ -400,10 +402,11 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
         rst_s = _field(r.rst_sent, nonascii, "RST") or "-"
         rst_r = _field(r.rst_rcvd, nonascii, "RST") or "-"
         if exch_tokens > 1:
-            exch_s = _tokens(r.exch_sent, exch_tokens, nonascii, "exchange") \
-                or ["-"] * exch_tokens
-            exch_r = _tokens(r.exch_rcvd, exch_tokens, nonascii, "exchange") \
-                or ["-"] * exch_tokens
+            empty = ["-"] + [exch_pad] * (exch_tokens - 1)
+            exch_s = _tokens(r.exch_sent, exch_tokens, nonascii, "exchange",
+                             exch_pad) or empty
+            exch_r = _tokens(r.exch_rcvd, exch_tokens, nonascii, "exchange",
+                             exch_pad) or empty
         else:
             exch_s = _field(r.exch_sent, nonascii, "exchange") or "-"
             exch_r = _field(r.exch_rcvd, nonascii, "exchange") or "-"

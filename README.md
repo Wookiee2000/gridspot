@@ -124,16 +124,53 @@ remembered between sessions.
 |---|---|---|---|---|
 | Serial-number contest (generic) | RST + serial | per band | (your choice) | — |
 | RSGB 80m Club Championship | RS(T) + serial from 001 (0 if none sent) | per band and mode (PSK63 and RTTY separately) | RSGB-80M-CC | [rules](https://www.rsgbcc.org/hf/rules/2026/r80mcc.shtml), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| RSGB 80m Autumn Series | RS(T) + serial | per band and mode (PSK63 and RTTY separately) | RSGB-80M-AUT | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=80mspcw), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| RSGB AFS 80m/40m – CW / SSB | RS(T) + serial; set CLUB: on export | per band and mode | RSGB-AFS-CW / RSGB-AFS-SSB | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=afsssb), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml), [names](https://www.rsgbcc.org/hf/information/cabrillo.shtml) |
+| RSGB 1.8 MHz (Top Band) | RST + serial + UK district code (599 001 NL); non-UK: serial only | per band and mode | RSGB-160 | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=1sttopband), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml), [templates](https://www.rsgbcc.org/hf/formats/templates.shtml) |
+| RSGB Commonwealth (BERU) | RST + serial; HQ stations add HQ (599 001 HQ) | per band (approximate, see below) | RSGB-COMMONWEALTH | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=BERU), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| RSGB Low Power | RST + serial + power, W as the decimal point (599 001 1W5; 1W, 10W, QRO) | per band | RSGB-LOW-POWER | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=LPFD), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| RSGB CW Field Day (NFD) | RST + serial | per band | RSGB-NFD | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=NFD), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| RSGB SSB Field Day | RS + serial | per band | RSGB-SSB-FD | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=SSBNFD), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| RSGB IOTA Contest | RS(T) + serial; island stations add their IOTA ref (599 001 EU-005) | per band and mode | RSGB-IOTA | [rules](https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=iota), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml), [templates](https://www.rsgbcc.org/hf/formats/templates.shtml) |
 | CQ WW DX – SSB / CW | RS(T) + CQ zone | per band | CQ-WW-SSB / CQ-WW-CW | [rules](https://cqww.com/rules.htm), [Cabrillo](https://cqww.com/cabrillo.htm) |
 | CQ WW RTTY | RST + CQ zone + state/province (W/VE) or DX | per band | CQ-WW-RTTY | [rules](https://www.cqwwrtty.com/rules.htm), [Cabrillo](https://www.cqwwrtty.com/cabrillo.htm) |
 | CQ WPX – SSB / CW | RS(T) + serial from 001 | per band | CQ-WPX-SSB / CQ-WPX-CW | [rules](https://www.cqwpx.com/rules.htm), [Cabrillo](https://www.cqwpx.com/cabrillo.htm) |
 | IARU HF Championship | RS(T) + ITU zone, or society (HQ stations) | per band and mode | IARU-HF | [rules](https://contests.arrl.org/ContestRules/IARU-HF-Rules.pdf), [names](https://contestcalendar.com/cabnames.php) |
 | ARRL DX – CW / SSB (from DX) | sent: RS(T) + power; received: RS(T) + state/province | per band | ARRL-DX-CW / ARRL-DX-SSB | [rules](https://contests.arrl.org/ContestRules/DX-Rules.pdf), [names](https://contestcalendar.com/cabnames.php) |
 
-Left out because their rules could not be confirmed when this was written: the RSGB 80m Autumn Series (a Cabrillo
-name, RSGB-80M-AUT, is listed but its rules page could not be found), CQ WPX RTTY, and the other RSGB HF contests
-(AFS, 1.8 MHz, Commonwealth, RoLo, NFD, Low Power, IOTA and others), which have their own exchanges. Use Custom /
-none for these, or add a preset as below. Rules change from year to year: check the current rules before a contest.
+Notes on the RSGB presets (v0.2.11; all rules checked on 2026-12-18 against the 2026 rules on rsgbcc.org):
+
+- **Exch Sent with your own part**: for 1.8 MHz, Low Power, Commonwealth and IOTA, Exch Sent is the automatic serial
+  followed by your own fixed part — your district code (e.g. `001 NL`), your power (`001 5W`), `HQ` for a Commonwealth
+  HQ station, or your IOTA reference (`001 EU-005`). Type it once after the serial; Ham Logger keeps it with each new
+  serial and remembers it for that preset. Leave it empty if you have none (non-UK stations in the 1.8 MHz contest,
+  non-HQ stations in the Commonwealth, mainland stations in IOTA).
+- **Cabrillo fillers**: where the second exchange field is empty, the export writes the hyphens the RSGB examples use
+  (`--` for 1.8 MHz and Commonwealth, `---` for Low Power, `------` for IOTA).
+- **Received checks**: a UK district code must be two letters, a Commonwealth extra must be `HQ`, a Low Power power
+  must look like `5W`, `1W5` or `QRO`, and an IOTA reference like `EU-005` (continent + three digits). As always only
+  a warning with Log anyway / Cancel.
+- **Commonwealth dupe check is approximate**: the 2026 rules do not state a dupe rule in so many words, so the preset
+  uses once per band (the contest is CW only). Check the rules if in doubt.
+- **AFS**: all entries are Assisted (the dialog starts with CATEGORY-ASSISTED: ASSISTED); fill in **CLUB:** with your
+  society's name in the export dialog.
+- **IOTA**: Ham Logger does not write the IOTA-only header lines (IOTA-ISLAND-NAME, CATEGORY-LOCATION, CATEGORY-TIME,
+  CATEGORY-OVERLAY). Choose them in the RSGB log robot's dialogue when you upload, which sets the header for you.
+- Mixed-mode contests (1.8 MHz in February, IOTA) let you work a station once on CW and once on SSB on each band,
+  hence per band and mode.
+
+Left out, with the reason:
+
+- **AFS Datamodes**: the rules are clear, but no official Cabrillo CONTEST: name could be found on the RSGB pages.
+- **Club Calls**: the exchange sent on air (HQ / CM / NC plus a club abbreviation) differs from the Cabrillo template
+  (CLUB / MEMBER / NONE plus the club name), and the official example could not be read in full, so the layout could
+  not be confirmed.
+- **RoLo** and the **21/28 MHz** contests: not in the 2026 RSGB HF contest calendar.
+- **CQ WPX RTTY** and other RSGB HF contests (UKEI DX, Eclipse, FT4 series, GR2HQ, 80m CC Sprints, RoPoCo, RSGB DX)
+  were not checked for this release.
+
+Use Custom / none for these, or add a preset as below. Rules change from year to year: check the current rules before
+a contest.
 
 ### Adding a preset
 Presets live in `contest_presets.py` in the `PRESETS` dictionary; the picker, the exchange check and the export all
@@ -144,13 +181,16 @@ read it, so adding an entry is enough — no UI changes. Example:
     "label": "My Contest",               # text in the picker
     "contest": "MY-CONTEST",             # Cabrillo CONTEST: name ("" = leave as typed)
     "rule": lu.RULE_BAND,                # RULE_BAND, RULE_BAND_MODE or RULE_ONCE
-    "sent": "fixed",                     # "serial" (Auto serial) or "fixed"
-    "sent_default": "14",                # first fixed value offered (fixed only)
+    "sent": "fixed",                     # "serial" (Auto serial), "fixed", or
+                                         #   "serial+fixed" (serial then your own part)
+    "sent_default": "14",                # first fixed value offered (fixed and serial+fixed)
     "sent_hint": "your CQ zone",         # placeholder in Exch Sent
     "rcvd": "cq_zone",                   # check: serial, cq_zone, itu_zone_or_society,
-                                         #        state_province or cq_zone_qth
+                                         #   state_province, cq_zone_qth, serial_district,
+                                         #   serial_hq, serial_power or serial_iota
     "rcvd_hint": "CQ zone 1–40",         # placeholder in Exch Rcvd
     "exch_tokens": 1,                    # exchange fields in the Cabrillo QSO line
+    "exch_pad": "-",                     # optional filler for empty extra fields, e.g. "--"
     "categories": {"CATEGORY-MODE": "CW"},   # optional export dialog defaults
     "mode_codes": {"PSK63": "PS"},       # optional mode code overrides
     "summary": "RST + CQ zone; once per band.",

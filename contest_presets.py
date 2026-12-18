@@ -9,14 +9,20 @@ exchange check and the Cabrillo export all read it from here.  Fields:
   label       text in the picker
   contest     Cabrillo CONTEST: name ("" = leave the export dialog's value)
   rule        dupe rule: log_utils.RULE_BAND, RULE_BAND_MODE or RULE_ONCE
-  sent        "serial" = Auto serial 001, 002, …; or "fixed" = a fixed exchange
-              the operator sets once (remembered per preset)
-  sent_default  the fixed exchange offered first (e.g. "14", the UK CQ zone)
+  sent        "serial" = Auto serial 001, 002, …; "fixed" = a fixed exchange
+              the operator sets once (remembered per preset); or
+              "serial+fixed" = Auto serial followed by a fixed part the
+              operator sets once (RSGB 1.8 MHz: "001 NL", the district code)
+  sent_default  the fixed exchange (or fixed part) offered first, e.g. "14",
+              the UK CQ zone; may be "" for serial+fixed (nothing after the
+              serial, as a non-UK station sends in the RSGB 1.8 MHz contests)
   sent_hint   placeholder for Exch Sent
   rcvd        check for the received exchange: a key of CHECKS
   rcvd_hint   placeholder for Exch Rcvd
   exch_tokens how many space-separated fields the exchange has in the
               Cabrillo QSO line (CQ WW RTTY: zone and state/province = 2)
+  exch_pad    filler for a missing second field in the Cabrillo QSO line
+              (default "-"; RSGB: "--" no district, "------" no IOTA ref)
   categories  Cabrillo CATEGORY-… values to offer in the export dialog
   mode_codes  logged mode → Cabrillo mode code, where the sponsor wants
               something other than the general mapping
@@ -27,6 +33,7 @@ exchange check and the Cabrillo export all read it from here.  Fields:
 The "custom" preset changes nothing: Ham Logger behaves exactly as v0.2.9.
 """
 
+import re
 from collections import OrderedDict
 
 try:                     # inside the plugin package
@@ -36,6 +43,14 @@ except ImportError:      # loaded on its own (unit tests)
 
 CUSTOM = "custom"
 CHECKED = "2026-12-18"
+SENT_SERIAL_FIXED = "serial+fixed"
+SENT_KINDS = ("serial", "fixed", SENT_SERIAL_FIXED)
+
+# Official RSGB pages used by the RSGB presets (all checked 2026-12-18).
+RSGB_RULES = "https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest="
+RSGB_CABRILLO = "https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml"
+RSGB_CABRILLO_NAMES = "https://www.rsgbcc.org/hf/information/cabrillo.shtml"
+RSGB_TEMPLATES = "https://www.rsgbcc.org/hf/formats/templates.shtml"
 
 UK_CQ_ZONE = "14"     # England, Scotland, Wales, NI, IoM, Jersey, Guernsey
 UK_ITU_ZONE = "27"
@@ -79,6 +94,198 @@ PRESETS = OrderedDict([
         "summary": "RS(T) + serial; once per mode (PSK63 and RTTY count separately).",
         "sources": ["https://www.rsgbcc.org/hf/rules/2026/r80mcc.shtml",
                     "https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml"],
+    }),
+    # RSGB 3.5 MHz (80m) Autumn Series (CW, SSB, Data).  Exchange "RS(T) plus
+    # Serial Number starting at 1"; 3.5 MHz only, one mode per session, and in
+    # Data sessions "the same station may be worked once on PSK63 and once on
+    # RTTY", hence callsign per band and mode.  Cabrillo: CONTEST: RSGB-80M-AUT
+    # with mode codes CW, PH, PS (PSK63) and RY (RTTY).
+    # Sources checked 2026-12-18 (rules updated 18 January 2026):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=80mspcw
+    #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+    ("rsgb_80m_aut", {
+        "label": "RSGB 80m Autumn Series",
+        "contest": "RSGB-80M-AUT",
+        "rule": lu.RULE_BAND_MODE,
+        "sent": "serial",
+        "sent_hint": "001",
+        "rcvd": "serial",
+        "rcvd_hint": "serial (0 if none sent)",
+        "exch_tokens": 1,
+        "categories": {"CATEGORY-BAND": "80M"},
+        "mode_codes": {"PSK63": "PS", "PSK": "PS"},
+        "summary": "RS(T) + serial; once per mode (PSK63 and RTTY count separately).",
+        "sources": [RSGB_RULES + "80mspcw", RSGB_CABRILLO],
+    }),
+    # RSGB AFS 80m/40m Contests, CW and SSB.  Exchange "RS(T) plus Serial
+    # Number starting at 1 and incrementing by 1, irrespective of band"; "A
+    # station may be contacted once for points on each mode, on each band".
+    # "All stations are classified as Assisted."  Cabrillo: RSGB-AFS-CW and
+    # RSGB-AFS-SSB (official name list and example SSB log); CLUB: is required.
+    # (AFS Datamodes is left out: no official Cabrillo CONTEST: name found.)
+    # Sources checked 2026-12-18 (rules updated 18 January 2026):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=afsssb
+    #   https://www.rsgbcc.org/hf/information/cabrillo.shtml
+    #   https://www.rsgbcc.org/hf/formats/afs_phone.txt
+    ("rsgb_afs_cw", {
+        "label": "RSGB AFS 80m/40m – CW",
+        "contest": "RSGB-AFS-CW",
+        "rule": lu.RULE_BAND_MODE,
+        "sent": "serial",
+        "sent_hint": "001",
+        "rcvd": "serial",
+        "rcvd_hint": "serial (0 if none sent)",
+        "exch_tokens": 1,
+        "categories": {"CATEGORY-MODE": "CW", "CATEGORY-ASSISTED": "ASSISTED"},
+        "summary": "RST + serial (599 001); once per band and mode. Set CLUB: on export.",
+        "sources": [RSGB_RULES + "afsssb", RSGB_CABRILLO_NAMES, RSGB_CABRILLO],
+    }),
+    ("rsgb_afs_ssb", {
+        "label": "RSGB AFS 80m/40m – SSB",
+        "contest": "RSGB-AFS-SSB",
+        "rule": lu.RULE_BAND_MODE,
+        "sent": "serial",
+        "sent_hint": "001",
+        "rcvd": "serial",
+        "rcvd_hint": "serial (0 if none sent)",
+        "exch_tokens": 1,
+        "categories": {"CATEGORY-MODE": "SSB", "CATEGORY-ASSISTED": "ASSISTED"},
+        "summary": "RS + serial (59 001); once per band and mode. Set CLUB: on export.",
+        "sources": [RSGB_RULES + "afsssb", RSGB_CABRILLO_NAMES,
+                    "https://www.rsgbcc.org/hf/formats/afs_phone.txt"],
+    }),
+    # RSGB 1.8 MHz Contests (February CW+SSB, November CW).  Exchange "RST
+    # plus Serial Number starting at 1 … UK&CD entrants also send their
+    # 2-character District Code"; "In the February event, stations may be
+    # worked on both SSB and CW for QSO points" → callsign per band and mode.
+    # Cabrillo: RSGB-160, QSO line "599 001 NL … 599 003 NG", "--" where no
+    # district is sent (non-UK stations).
+    # Sources checked 2026-12-18 (rules updated 18 January 2026):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=1sttopband
+    #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+    #   https://www.rsgbcc.org/hf/formats/templates.shtml
+    ("rsgb_160", {
+        "label": "RSGB 1.8 MHz (Top Band)",
+        "contest": "RSGB-160",
+        "rule": lu.RULE_BAND_MODE,
+        "sent": SENT_SERIAL_FIXED,
+        "sent_default": "",
+        "sent_hint": "serial + your district, e.g. 001 NL",
+        "rcvd": "serial_district",
+        "rcvd_hint": "serial + district, e.g. 003 NG",
+        "exch_tokens": 2,
+        "exch_pad": "--",
+        "categories": {"CATEGORY-BAND": "160M"},
+        "summary": "RST + serial + UK district code (599 001 NL); non-UK send the "
+                   "serial only; once per mode.",
+        "sources": [RSGB_RULES + "1sttopband", RSGB_CABRILLO, RSGB_TEMPLATES],
+    }),
+    # RSGB Commonwealth Contest (BERU), CW only.  Exchange "RST plus serial
+    # number starting at 1 … HQ stations add 'HQ'".  The rules give no dupe
+    # sentence; points and call-area bonuses count per band, so the check is
+    # per band (approximate, see README).  Cabrillo: RSGB-COMMONWEALTH, QSO
+    # line "599 0001 -- … 599 801 HQ".
+    # Sources checked 2026-12-18 (rules updated 08 March 2026):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=BERU
+    #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+    ("rsgb_commonwealth", {
+        "label": "RSGB Commonwealth (BERU)",
+        "contest": "RSGB-COMMONWEALTH",
+        "rule": lu.RULE_BAND,
+        "sent": SENT_SERIAL_FIXED,
+        "sent_default": "",
+        "sent_hint": "serial (HQ stations: 001 HQ)",
+        "rcvd": "serial_hq",
+        "rcvd_hint": "serial, + HQ from HQ stations",
+        "exch_tokens": 2,
+        "exch_pad": "--",
+        "categories": {"CATEGORY-MODE": "CW"},
+        "summary": "RST + serial (599 001), HQ stations add HQ; once per band "
+                   "(approximate).",
+        "sources": [RSGB_RULES + "BERU", RSGB_CABRILLO],
+    }),
+    # RSGB International Low Power Contest, CW only, 3.5/7/14 MHz.  Exchange
+    # "RS(T) + Serial Number … + Transmitted power", power with 'W' as the
+    # decimal point (1W, 10W, 1W5), 'QRO' above 10W; "Stations may be
+    # contacted once on each band".  Cabrillo: RSGB-LOW-POWER, QSO line
+    # "599 001 1W5 … 599 003 10W".
+    # Sources checked 2026-12-18 (rules updated 1 December 2025):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=LPFD
+    #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+    ("rsgb_low_power", {
+        "label": "RSGB Low Power",
+        "contest": "RSGB-LOW-POWER",
+        "rule": lu.RULE_BAND,
+        "sent": SENT_SERIAL_FIXED,
+        "sent_default": "",
+        "sent_hint": "serial + your power, e.g. 001 5W",
+        "rcvd": "serial_power",
+        "rcvd_hint": "serial + power, e.g. 003 1W5",
+        "exch_tokens": 2,
+        "exch_pad": "---",
+        "categories": {"CATEGORY-MODE": "CW"},
+        "summary": "RST + serial + power, W as the decimal point (599 001 1W5, "
+                   "QRO over 10W); once per band.",
+        "sources": [RSGB_RULES + "LPFD", RSGB_CABRILLO],
+    }),
+    # RSGB CW National Field Day and SSB Field Day.  Exchange "RS(T) plus a
+    # serial number starting at 1 … irrespective of band"; "A station may be
+    # contacted once on each band".  Cabrillo: RSGB-NFD / RSGB-SSB-FD.
+    # Sources checked 2026-12-18 (rules updated 1 December 2025):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=NFD
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=SSBNFD
+    #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+    ("rsgb_nfd", {
+        "label": "RSGB CW Field Day (NFD)",
+        "contest": "RSGB-NFD",
+        "rule": lu.RULE_BAND,
+        "sent": "serial",
+        "sent_hint": "001",
+        "rcvd": "serial",
+        "rcvd_hint": "serial (0 if none sent)",
+        "exch_tokens": 1,
+        "categories": {"CATEGORY-MODE": "CW"},
+        "summary": "RST + serial (599 001); each station once per band.",
+        "sources": [RSGB_RULES + "NFD", RSGB_CABRILLO],
+    }),
+    ("rsgb_ssb_fd", {
+        "label": "RSGB SSB Field Day",
+        "contest": "RSGB-SSB-FD",
+        "rule": lu.RULE_BAND,
+        "sent": "serial",
+        "sent_hint": "001",
+        "rcvd": "serial",
+        "rcvd_hint": "serial (0 if none sent)",
+        "exch_tokens": 1,
+        "categories": {"CATEGORY-MODE": "SSB"},
+        "summary": "RS + serial (59 001); each station once per band.",
+        "sources": [RSGB_RULES + "SSBNFD", RSGB_CABRILLO],
+    }),
+    # RSGB IOTA Contest, CW and SSB, 3.5–28 MHz.  World stations send "RS(T)
+    # and serial number starting from 1"; island stations add "their IOTA
+    # Reference"; "Mixed-Mode entrants may contact stations on both CW and
+    # SSB on each band" → callsign per band and mode.  Cabrillo: RSGB-IOTA,
+    # QSO line "599 0001 EU-005 … 599 0031 ------" ("------" = no reference).
+    # Island name, CATEGORY-LOCATION and CATEGORY-TIME are not written by
+    # Ham Logger (see README).
+    # Sources checked 2026-12-18 (rules updated 10 February 2026):
+    #   https://www.rsgbcc.org/cgi-bin/hfcontest_rules.pl?year=2026&contest=iota
+    #   https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml
+    #   https://www.rsgbcc.org/hf/formats/templates.shtml
+    ("rsgb_iota", {
+        "label": "RSGB IOTA Contest",
+        "contest": "RSGB-IOTA",
+        "rule": lu.RULE_BAND_MODE,
+        "sent": SENT_SERIAL_FIXED,
+        "sent_default": "",
+        "sent_hint": "serial (islands: 001 EU-005)",
+        "rcvd": "serial_iota",
+        "rcvd_hint": "serial + IOTA ref, e.g. 031 EU-005",
+        "exch_tokens": 2,
+        "exch_pad": "------",
+        "summary": "RS(T) + serial, island stations + IOTA ref (599 001 EU-005); "
+                   "once per band and mode.",
+        "sources": [RSGB_RULES + "iota", RSGB_CABRILLO, RSGB_TEMPLATES],
     }),
     # CQ World Wide DX Contest, SSB and CW.  Exchange "RS(T) report plus CQ
     # Zone number of the station location" (599 05); "Stations may be
@@ -279,12 +486,57 @@ def _check_zone_qth(t):
     return None
 
 
+# RSGB exchanges of a serial plus an optional or required second field.
+# A field of hyphens ("--", "------") is what the Cabrillo log holds when
+# nothing was sent, so it is accepted too.
+IOTA_CONTINENTS = ("AF", "AN", "AS", "EU", "NA", "OC", "SA")
+_HYPHENS = re.compile(r"^-+$")
+_DISTRICT = re.compile(r"^[A-Z]{2}$")
+_POWER = re.compile(r"^(\d+W\d*|QRO)$")              # 1W, 10W, 1W5, QRO
+_IOTA_REF = re.compile(r"^(%s)-?\d{3}$" % "|".join(IOTA_CONTINENTS))
+
+
+def _serial_plus(t, field_ok, what, example, required=False):
+    parts = t.split()
+    serial = _check_serial(parts[0])
+    if serial:
+        return serial
+    if len(parts) > 2:
+        return f"expected a serial and {what} only (e.g. {example})"
+    if len(parts) == 1:
+        return f"expected a serial and {what} (e.g. {example})" if required else None
+    if _HYPHENS.match(parts[1]) or field_ok(parts[1]):
+        return None
+    return f"the part after the serial should be {what} (e.g. {example})"
+
+
+def _check_serial_district(t):
+    return _serial_plus(t, _DISTRICT.match, "a 2-letter district code", "003 NG")
+
+
+def _check_serial_hq(t):
+    return _serial_plus(t, lambda f: f == "HQ", "HQ", "801 HQ")
+
+
+def _check_serial_power(t):
+    return _serial_plus(t, _POWER.match, "the power sent", "003 1W5, 012 QRO",
+                        required=True)
+
+
+def _check_serial_iota(t):
+    return _serial_plus(t, _IOTA_REF.match, "an IOTA reference", "031 EU-005")
+
+
 CHECKS = {
     "serial": _check_serial,
     "cq_zone": _check_cq_zone,
     "itu_zone_or_society": _check_itu,
     "state_province": _check_state,
     "cq_zone_qth": _check_zone_qth,
+    "serial_district": _check_serial_district,
+    "serial_hq": _check_serial_hq,
+    "serial_power": _check_serial_power,
+    "serial_iota": _check_serial_iota,
 }
 
 
@@ -332,10 +584,14 @@ def validate_presets():
                 problems.append(f"{key}: missing {field}")
         if p.get("rule") not in lu.DUPE_RULE_KEYS:
             problems.append(f"{key}: unknown dupe rule {p.get('rule')!r}")
-        if p.get("sent") not in ("serial", "fixed"):
-            problems.append(f"{key}: sent must be 'serial' or 'fixed'")
+        if p.get("sent") not in SENT_KINDS:
+            problems.append(f"{key}: sent must be 'serial', 'fixed' or 'serial+fixed'")
         if p.get("sent") == "fixed" and not p.get("sent_default"):
             problems.append(f"{key}: a fixed exchange needs sent_default")
+        if p.get("sent") == SENT_SERIAL_FIXED and p.get("exch_tokens", 1) < 2:
+            problems.append(f"{key}: serial+fixed needs exch_tokens of 2 or more")
+        if "exch_pad" in p and not _HYPHENS.match(str(p["exch_pad"])):
+            problems.append(f"{key}: exch_pad must be hyphens")
         if p.get("rcvd") not in CHECKS:
             problems.append(f"{key}: unknown received-exchange check {p.get('rcvd')!r}")
         if p.get("contest") and not p.get("sources"):

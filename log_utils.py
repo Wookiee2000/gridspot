@@ -274,13 +274,17 @@ def sort_rows(records, field, descending=False):
     return idx
 
 
-def next_serial(records, start_utc="", width=3):
+def next_serial(records, start_utc="", width=3, leading=False):
     """Serial number to send next in a contest: one more than the highest
     all-digit 'Exch sent' since *start_utc*, zero-padded to *width*
-    ('001' for the first QSO; '1000' after '999')."""
+    ('001' for the first QSO; '1000' after '999').  With *leading* only the
+    first field of 'Exch sent' counts ('012 NL' → 12), for exchanges that
+    are a serial plus a fixed part."""
     top = 0
     for r in records:
         sent = str(r.exch_sent or "").strip()
+        if leading:
+            sent = (sent.split() or [""])[0]
         if sent.isdigit() and r.utc and (not start_utc or r.utc >= start_utc):
             top = max(top, int(sent))
     return str(top + 1).zfill(width)

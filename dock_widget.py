@@ -2088,21 +2088,29 @@ class HamLoggerDockWidget(QDockWidget):
         return self.settings.value(SETTINGS_PRESET_SENT_PREFIX + key,
                                    p.get("sent_default", ""), type=str)
 
-    def _remember_fixed_sent(self):
-        """Keep the operator's own fixed exchange (CQ zone, power…) per preset."""
-        key = self.contest_preset()
-        if cp.get(key).get("sent") != "fixed":
-            return
+    def _remember_fixed_sent(self, key=None):
+        """Keep the operator's own fixed exchange (CQ zone, power…) per preset;
+        for a serial + fixed part preset (RSGB 1.8 MHz: 001 NL) the part after
+        the serial."""
+        key = key or self.contest_preset()
+        sent = cp.get(key).get("sent")
         text = self.exch_sent_edit.text().strip().upper()
-        if text:
+        if sent == cp.SENT_SERIAL_FIXED:
+            if text:     # "001" alone = nothing after the serial (e.g. non-UK)
+                self.settings.setValue(SETTINGS_PRESET_SENT_PREFIX + key,
+                                       " ".join(text.split()[1:]))
+        elif sent == "fixed" and text:
             self.settings.setValue(SETTINGS_PRESET_SENT_PREFIX + key, text)
 
     def _on_preset_changed(self, _index=None):
         prev = getattr(self, "_shown_preset", cp.CUSTOM)
-        if cp.get(prev).get("sent") == "fixed" and not self.exch_auto_check.isChecked():
+        prev_sent = cp.get(prev).get("sent")
+        if prev_sent == "fixed" and not self.exch_auto_check.isChecked():
             text = self.exch_sent_edit.text().strip().upper()   # keep the old preset's
             if text:
                 self.settings.setValue(SETTINGS_PRESET_SENT_PREFIX + prev, text)
+        elif prev_sent == cp.SENT_SERIAL_FIXED:
+            self._remember_fixed_sent(prev)
         self.settings.setValue(SETTINGS_CONTEST_PRESET_KEY, self.contest_preset())
         self._apply_preset()
 
@@ -2147,10 +2155,16 @@ class HamLoggerDockWidget(QDockWidget):
         self._on_contest_settings_changed()
 
     def _refresh_serial(self):
-        """Auto serial: put the next serial number in Exch Sent."""
+        """Auto serial: put the next serial number in Exch Sent (followed by
+        the preset's remembered fixed part, e.g. '004 NL', where it has one)."""
         if self.is_contest_on() and self.exch_auto_check.isChecked():
-            self.exch_sent_edit.setText(
-                lu.next_serial(self._all_records(), self.contest_start_utc()))
+            key = self.contest_preset()
+            both = cp.get(key).get("sent") == cp.SENT_SERIAL_FIXED
+            text = lu.next_serial(self._all_records(), self.contest_start_utc(),
+                                  leading=both)
+            if both:
+                text = " ".join([text] + self._preset_sent_value(key).split())
+            self.exch_sent_edit.setText(text)
 
     def _all_records(self):
         if self._log_index is None:
@@ -2235,7 +2249,8 @@ class HamLoggerDockWidget(QDockWidget):
         result = cab.build_log(records, v["header"], v["start_utc"], v["end_utc"], rule,
                                v["leave_out_dupes"], f"Ham Logger {_plugin_version()}",
                                exch_tokens=p.get("exch_tokens", 1),
-                               mode_codes=p.get("mode_codes"))
+                               mode_codes=p.get("mode_codes"),
+                               exch_pad=p.get("exch_pad", "-"))
         period = cab.fmt_period(v["start_utc"], v["end_utc"])
         if result.period_count == 0:
             QMessageBox.warning(self, title, f"No QSOs in the period {period}: "
