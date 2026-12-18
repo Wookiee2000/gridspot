@@ -120,11 +120,14 @@ def to_ascii(text):
     return res, res != s
 
 
-def cabrillo_mode(mode):
-    """Cabrillo mode code for a logged mode ('' if no mode is logged)."""
+def cabrillo_mode(mode, overrides=None):
+    """Cabrillo mode code for a logged mode ('' if no mode is logged).
+    *overrides* (logged mode → code) comes from a contest preset."""
     m = str(mode or "").strip().upper()
     if not m:
         return ""
+    if overrides and m in overrides:
+        return overrides[m]
     return _MODE_MAP.get(m, "DG")     # FT8, FT4, PSK31, JS8, OLIVIA, ... = digital
 
 
@@ -312,7 +315,11 @@ def qso_line(freq, mode, date, time, mycall, rst_s, exch_s, call, rst_r, exch_r,
     if with_rst:
         sent.append(f"{rst_s:>3}")
         rcvd.append(f"{rst_r:>3}")
-    if with_exch:
+    if with_exch:                   # a list = several exchange fields (CQ WW RTTY)
+        if isinstance(exch_s, (list, tuple)):
+            exch_s = " ".join(exch_s)
+        if isinstance(exch_r, (list, tuple)):
+            exch_r = " ".join(exch_r)
         sent.append(f"{exch_s:<6}")
         rcvd.append(f"{exch_r:<6}")
     parts = [f"QSO: {freq:>5}", f"{mode:<2}", date, time] + sent + rcvd
@@ -329,9 +336,28 @@ def _field(value, warnings_set, what):
     return v
 
 
+def _tokens(value, n, warnings_set, what):
+    """The exchange as exactly *n* fields: split on spaces, missing ones '-',
+    extra ones joined to the last with '-'."""
+    v, changed = to_ascii(str(value or "").strip().upper())
+    if changed:
+        warnings_set.add(what)
+    parts = v.split()
+    if not parts:
+        return []
+    if len(parts) > n:
+        parts = parts[:n - 1] + ["-".join(parts[n - 1:])]
+    return parts + ["-"] * (n - len(parts))
+
+
 def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
-              leave_out_dupes=False, created_by="Ham Logger"):
+              leave_out_dupes=False, created_by="Ham Logger", exch_tokens=1,
+              mode_codes=None):
     """Cabrillo text for the QSOs in [start_utc, end_utc].
+
+    *exch_tokens* and *mode_codes* come from a contest preset: the number of
+    space-separated exchange fields (CQ WW RTTY: 2, "14 DX") and mode code
+    overrides (RSGB: PSK63 → PS).  The defaults give the v0.2.9 output.
 
     Returns ExportResult(text, written, dupes, per_band, warnings, skipped,
     period_count): *written* QSO lines, *dupes* = number of dupes in the
@@ -364,7 +390,7 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
         if not freq:
             n_nofreq += 1
             freq = "?"
-        mode = cabrillo_mode(r.mode)
+        mode = cabrillo_mode(r.mode, mode_codes)
         if not mode:
             n_nomode += 1
             mode = "??"
@@ -373,8 +399,14 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
             n_badcall += 1
         rst_s = _field(r.rst_sent, nonascii, "RST") or "-"
         rst_r = _field(r.rst_rcvd, nonascii, "RST") or "-"
-        exch_s = _field(r.exch_sent, nonascii, "exchange") or "-"
-        exch_r = _field(r.exch_rcvd, nonascii, "exchange") or "-"
+        if exch_tokens > 1:
+            exch_s = _tokens(r.exch_sent, exch_tokens, nonascii, "exchange") \
+                or ["-"] * exch_tokens
+            exch_r = _tokens(r.exch_rcvd, exch_tokens, nonascii, "exchange") \
+                or ["-"] * exch_tokens
+        else:
+            exch_s = _field(r.exch_sent, nonascii, "exchange") or "-"
+            exch_r = _field(r.exch_rcvd, nonascii, "exchange") or "-"
         if with_rst and "-" in (rst_s, rst_r) and not (r.rst_sent and r.rst_rcvd):
             n_norst += 1
         if with_exch and (not str(r.exch_sent or "").strip()

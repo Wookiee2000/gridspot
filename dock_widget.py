@@ -101,6 +101,7 @@ from .adif_utils import (
 from . import spot_sources as ss
 from . import log_utils as lu
 from . import cabrillo as cab
+from . import contest_presets as cp
 from .cabrillo_dialog import CabrilloExportDialog, TEXT_FIELDS as CAB_TEXT_FIELDS
 
 # ---------------------------------------------------------------------------
@@ -129,7 +130,7 @@ def _plugin_version():
 # so the plugin also names itself in the Referer header.
 CLIENT_ID = f"QGIS-Ham-Logger/{_plugin_version()}"
 REFERER = f"qgis-plugin://ham_logger/{_plugin_version()}"
-MODES = ["SSB", "CW", "FT8", "FT4", "FM", "RTTY", "PSK31"]
+MODES = ["SSB", "CW", "FT8", "FT4", "FM", "RTTY", "PSK31", "PSK63"]
 BANDS = [
     "160m", "80m", "60m", "40m", "30m", "20m",
     "17m", "15m", "12m", "10m", "6m", "2m", "70cm",
@@ -147,6 +148,10 @@ SETTINGS_CONTEST_RULE_KEY = "ham_logger/contest_rule"
 SETTINGS_CONTEST_SERIAL_KEY = "ham_logger/contest_auto_serial"
 SETTINGS_CABRILLO_PREFIX = "ham_logger/cabrillo/"      # + header tag, e.g. CONTEST
 SETTINGS_CABRILLO_DIR_KEY = "ham_logger/cabrillo_dir"
+SETTINGS_CONTEST_PRESET_KEY = "ham_logger/contest_preset"
+SETTINGS_PRESET_SENT_PREFIX = "ham_logger/contest_sent/"   # + preset key
+EXCH_SENT_PLACEHOLDER = "e.g. 001 or IO91"
+EXCH_RCVD_PLACEHOLDER = "exchange received"
 # Contest exchange fields (v0.2.9), added to older GeoPackages when missing
 QSO_EXCH_FIELDS = ["exch_sent", "exch_rcvd"]
 WORKED_DEBOUNCE_MS = 250    # pause after typing before the look-up runs
@@ -934,7 +939,7 @@ class HamLoggerDockWidget(QDockWidget):
 
         # Contest exchange (shown while Contest mode is on)
         self.exch_sent_edit = QLineEdit()
-        self.exch_sent_edit.setPlaceholderText("e.g. 001 or IO91")
+        self.exch_sent_edit.setPlaceholderText(EXCH_SENT_PLACEHOLDER)
         self.exch_sent_edit.setToolTip("Exchange you send (serial number, locator, "
                                        "zone…), saved with the QSO for Cabrillo export")
         self.exch_auto_check = QCheckBox("Auto serial")
@@ -944,7 +949,7 @@ class HamLoggerDockWidget(QDockWidget):
         self.exch_auto_check.setChecked(
             self.settings.value(SETTINGS_CONTEST_SERIAL_KEY, True, type=bool))
         self.exch_rcvd_edit = QLineEdit()
-        self.exch_rcvd_edit.setPlaceholderText("exchange received")
+        self.exch_rcvd_edit.setPlaceholderText(EXCH_RCVD_PLACEHOLDER)
         self.exch_rcvd_edit.setToolTip("Exchange the other station sent you")
         exch_sent_row = QWidget()
         es_lay = QHBoxLayout(exch_sent_row)
@@ -1156,6 +1161,24 @@ class HamLoggerDockWidget(QDockWidget):
             self.contest_rule_combo.setCurrentIndex(lu.DUPE_RULE_KEYS.index(rule))
         self.contest_check.setChecked(
             self.settings.value(SETTINGS_CONTEST_ON_KEY, False, type=bool))
+        # Contest preset: exchange, dupe rule and Cabrillo name in one choice
+        self.contest_preset_combo = QComboBox()
+        self.contest_preset_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.contest_preset_combo.setMinimumContentsLength(16)
+        for key, p in cp.PRESETS.items():
+            self.contest_preset_combo.addItem(p["label"], key)
+            self.contest_preset_combo.setItemData(
+                self.contest_preset_combo.count() - 1, p.get("summary", ""), Qt.ToolTipRole)
+        self.contest_preset_combo.setToolTip(
+            "Sets Exch Sent, the received-exchange check, the dupe rule and the "
+            "Cabrillo contest name. Custom / none leaves your own settings alone.")
+        preset = self.settings.value(SETTINGS_CONTEST_PRESET_KEY, cp.CUSTOM, type=str)
+        if preset not in cp.PRESETS:
+            preset = cp.CUSTOM
+        self.contest_preset_combo.setCurrentIndex(list(cp.PRESETS).index(preset))
+        self.contest_preset_info = QLabel("")
+        self.contest_preset_info.setWordWrap(True)
 
         contest_form = QFormLayout()
         contest_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
@@ -1163,6 +1186,8 @@ class HamLoggerDockWidget(QDockWidget):
         start_row.addWidget(self.contest_start_edit, 1)
         start_row.addWidget(self.contest_now_btn)
         contest_form.addRow(self.contest_check)
+        contest_form.addRow("Preset:", self.contest_preset_combo)
+        contest_form.addRow("", self.contest_preset_info)
         contest_form.addRow("Start:", start_row)
         contest_form.addRow("Dupe rule:", self.contest_rule_combo)
         self.export_cabrillo_btn = QPushButton("Export Cabrillo…")
@@ -1240,6 +1265,9 @@ class HamLoggerDockWidget(QDockWidget):
         self.contest_rule_combo.currentIndexChanged.connect(self._on_contest_settings_changed)
         self.contest_now_btn.clicked.connect(self._set_contest_start_now)
         self.exch_auto_check.toggled.connect(self._on_auto_serial_toggled)
+        self._apply_preset(initial=True)
+        self.contest_preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        self.exch_sent_edit.editingFinished.connect(self._remember_fixed_sent)
         self._update_contest_widgets()
         if self.is_contest_on():        # first serial once the panel is up
             QTimer.singleShot(0, self._refresh_serial)
@@ -1804,6 +1832,15 @@ class HamLoggerDockWidget(QDockWidget):
             self.log_status.setText(f"Not logged: {callsign} is a dupe "
                                     f"(worked at {lu.format_utc(dupe.utc)}).")
             return
+        # Contest preset: a received exchange that looks wrong is only a warning
+        exch_problem = None
+        if self.is_contest_on():
+            exch_problem = cp.check_received(self.contest_preset(),
+                                             self.exch_rcvd_edit.text())
+            if exch_problem and not self._confirm_exchange(callsign, exch_problem):
+                self.log_status.setText(f"Not logged: check the exchange from {callsign} "
+                                        f"({exch_problem}).")
+                return
 
         utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._add_missing_qso_fields(layer)
@@ -1852,11 +1889,14 @@ class HamLoggerDockWidget(QDockWidget):
                 pl.triggerRepaint()
 
         dupe_note = " (dupe, logged anyway)" if dupe is not None else ""
+        if exch_problem:
+            dupe_note += " (exchange queried, logged anyway)"
         self.log_status.setText(
             f"✔ Logged {callsign} ({grid}) at {utc_now}{dupe_note}{no_path_note}")
         self.callsign_edit.clear()
         self.comment_edit.clear()
         if contest:
+            self._remember_fixed_sent()
             self.exch_rcvd_edit.clear()
             self._refresh_serial()
         self._update_beam_readout()
@@ -2020,6 +2060,84 @@ class HamLoggerDockWidget(QDockWidget):
         box.exec_()
         return box.clickedButton() is log_btn
 
+    def _confirm_exchange(self, call, problem):
+        """Ask before logging a received exchange the preset does not expect.
+        True = log it anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Ham Logger — exchange")
+        label = self.contest_preset_combo.currentText()
+        rcvd = self.exch_rcvd_edit.text().strip().upper() or "(nothing)"
+        box.setText(f"Exchange from {call}: {rcvd} — {problem} ({label}).")
+        box.setInformativeText("Log this QSO anyway?")
+        log_btn = box.addButton("Log anyway", QMessageBox.AcceptRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is log_btn
+
+    # -- Contest presets ------------------------------------------------------
+
+    def contest_preset(self):
+        """Key of the chosen contest preset (cp.CUSTOM for Custom / none)."""
+        key = self.contest_preset_combo.currentData()
+        return key if key in cp.PRESETS else cp.CUSTOM
+
+    def _preset_sent_value(self, key):
+        p = cp.get(key)
+        return self.settings.value(SETTINGS_PRESET_SENT_PREFIX + key,
+                                   p.get("sent_default", ""), type=str)
+
+    def _remember_fixed_sent(self):
+        """Keep the operator's own fixed exchange (CQ zone, power…) per preset."""
+        key = self.contest_preset()
+        if cp.get(key).get("sent") != "fixed":
+            return
+        text = self.exch_sent_edit.text().strip().upper()
+        if text:
+            self.settings.setValue(SETTINGS_PRESET_SENT_PREFIX + key, text)
+
+    def _on_preset_changed(self, _index=None):
+        prev = getattr(self, "_shown_preset", cp.CUSTOM)
+        if cp.get(prev).get("sent") == "fixed" and not self.exch_auto_check.isChecked():
+            text = self.exch_sent_edit.text().strip().upper()   # keep the old preset's
+            if text:
+                self.settings.setValue(SETTINGS_PRESET_SENT_PREFIX + prev, text)
+        self.settings.setValue(SETTINGS_CONTEST_PRESET_KEY, self.contest_preset())
+        self._apply_preset()
+
+    def _apply_preset(self, initial=False):
+        """Put the chosen preset into the Quick Log exchange fields and the
+        dupe rule.  On start-up (*initial*) only hints and the fixed exchange
+        are restored, so a rule changed by hand stays as it was."""
+        key = self.contest_preset()
+        p = cp.get(key)
+        self._shown_preset = key
+        if cp.is_custom(key):
+            self.exch_sent_edit.setPlaceholderText(EXCH_SENT_PLACEHOLDER)
+            self.exch_rcvd_edit.setPlaceholderText(EXCH_RCVD_PLACEHOLDER)
+            self.contest_preset_info.setText("")
+            self.contest_preset_info.setVisible(False)
+            return
+        self.exch_sent_edit.setPlaceholderText(p.get("sent_hint", EXCH_SENT_PLACEHOLDER))
+        self.exch_rcvd_edit.setPlaceholderText(p.get("rcvd_hint", EXCH_RCVD_PLACEHOLDER))
+        info = p.get("summary", "")
+        if p.get("contest"):
+            info += f" Cabrillo: {p['contest']}."
+        self.contest_preset_info.setText(info)
+        self.contest_preset_info.setVisible(True)
+        if p["sent"] == "fixed":
+            if not initial or not self.exch_auto_check.isChecked():
+                self.exch_auto_check.setChecked(False)
+                self.exch_sent_edit.setText(self._preset_sent_value(key))
+        elif not initial:
+            if self.exch_auto_check.isChecked():
+                self._refresh_serial()
+            else:
+                self.exch_auto_check.setChecked(True)   # fills in the serial
+        if not initial and p.get("rule") in lu.DUPE_RULE_KEYS:
+            self.contest_rule_combo.setCurrentIndex(lu.DUPE_RULE_KEYS.index(p["rule"]))
+
     def _on_contest_toggled(self, on):
         if on:   # a new contest starts now (adjust the start if joining late)
             self.contest_start_edit.blockSignals(True)
@@ -2061,6 +2179,10 @@ class HamLoggerDockWidget(QDockWidget):
             qth = self.home_qth_edit.text().strip().upper()
             values["GRID-LOCATOR"] = (qth if maidenhead_to_latlon(qth) is not None
                                       else latlon_to_maidenhead(*coords)[:6])
+        p = cp.get(self.contest_preset())          # a preset names the contest
+        if p.get("contest"):
+            values["CONTEST"] = p["contest"]
+        values.update(p.get("categories", {}))
         return values
 
     def _save_cabrillo_settings(self, header, path):
@@ -2109,8 +2231,11 @@ class HamLoggerDockWidget(QDockWidget):
         title = "Ham Logger — Cabrillo export"
         records = self._all_records()
         rule = self.contest_rule()
+        p = cp.get(self.contest_preset())          # custom: v0.2.9 layout
         result = cab.build_log(records, v["header"], v["start_utc"], v["end_utc"], rule,
-                               v["leave_out_dupes"], f"Ham Logger {_plugin_version()}")
+                               v["leave_out_dupes"], f"Ham Logger {_plugin_version()}",
+                               exch_tokens=p.get("exch_tokens", 1),
+                               mode_codes=p.get("mode_codes"))
         period = cab.fmt_period(v["start_utc"], v["end_utc"])
         if result.period_count == 0:
             QMessageBox.warning(self, title, f"No QSOs in the period {period}: "

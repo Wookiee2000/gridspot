@@ -99,6 +99,69 @@ On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
   `STX_STRING`/`SRX_STRING` (as logged); ADIF import reads them back. Outside contest mode they are hidden and not
   stored.
 
+## Contest presets
+The **Preset** picker in the Contest section sets everything for a common contest in one go:
+
+- **Exch Sent**: either Auto serial (001, 002, …) or your own fixed exchange — your CQ zone (14 for the UK), ITU zone
+  (27 for the UK), *zone DX* for CQ WW RTTY, or your power for ARRL DX. Change it if you operate from elsewhere (or
+  type your society, e.g. RSGB, as an IARU HQ station); Ham Logger remembers your own value for each preset.
+- **Exch Rcvd**: the hint in the field shows what to copy, and the received exchange is checked when you log. A CQ
+  zone must be 1–40, an ITU zone 1–90 (or a society abbreviation), a serial digits only, an ARRL DX exchange a US
+  state or Canadian province, and CQ WW RTTY a zone plus state/province or DX. A doubtful exchange only brings up a
+  warning — **Log anyway** saves the QSO as copied (noted "exchange queried, logged anyway"), **Cancel** keeps the
+  form so you can correct it. Nothing is ever blocked.
+- **Dupe rule**: set to the contest's rule (you can still change it by hand afterwards).
+- **Cabrillo**: the export dialog starts with the contest's `CONTEST:` name and matching category (e.g.
+  CATEGORY-MODE: CW, or CATEGORY-BAND: 80M for the RSGB 80m CC), and the QSO lines use the contest's exchange
+  layout: RST then the exchange; for CQ WW RTTY the zone and state/province (or DX) as two fields, e.g.
+  `599 14 DX`; for the RSGB 80m CC, PSK63 is written as `PS` and RTTY as `RY`.
+
+**Custom / none** (the default) changes nothing: your own Exch Sent, Auto serial and dupe rule, no exchange check,
+and the v0.2.9 Cabrillo layout. Choosing it after a preset leaves the current settings as they are. The preset is
+remembered between sessions.
+
+| Preset | Exchange (sent / received) | Dupe rule | CONTEST: | Rules checked (2026-12-18) |
+|---|---|---|---|---|
+| Serial-number contest (generic) | RST + serial | per band | (your choice) | — |
+| RSGB 80m Club Championship | RS(T) + serial from 001 (0 if none sent) | per band and mode (PSK63 and RTTY separately) | RSGB-80M-CC | [rules](https://www.rsgbcc.org/hf/rules/2026/r80mcc.shtml), [Cabrillo](https://www.rsgbcc.org/hf/rules/Cabrillo/Cabrillo-Information.shtml) |
+| CQ WW DX – SSB / CW | RS(T) + CQ zone | per band | CQ-WW-SSB / CQ-WW-CW | [rules](https://cqww.com/rules.htm), [Cabrillo](https://cqww.com/cabrillo.htm) |
+| CQ WW RTTY | RST + CQ zone + state/province (W/VE) or DX | per band | CQ-WW-RTTY | [rules](https://www.cqwwrtty.com/rules.htm), [Cabrillo](https://www.cqwwrtty.com/cabrillo.htm) |
+| CQ WPX – SSB / CW | RS(T) + serial from 001 | per band | CQ-WPX-SSB / CQ-WPX-CW | [rules](https://www.cqwpx.com/rules.htm), [Cabrillo](https://www.cqwpx.com/cabrillo.htm) |
+| IARU HF Championship | RS(T) + ITU zone, or society (HQ stations) | per band and mode | IARU-HF | [rules](https://contests.arrl.org/ContestRules/IARU-HF-Rules.pdf), [names](https://contestcalendar.com/cabnames.php) |
+| ARRL DX – CW / SSB (from DX) | sent: RS(T) + power; received: RS(T) + state/province | per band | ARRL-DX-CW / ARRL-DX-SSB | [rules](https://contests.arrl.org/ContestRules/DX-Rules.pdf), [names](https://contestcalendar.com/cabnames.php) |
+
+Left out because their rules could not be confirmed when this was written: the RSGB 80m Autumn Series (a Cabrillo
+name, RSGB-80M-AUT, is listed but its rules page could not be found), CQ WPX RTTY, and the other RSGB HF contests
+(AFS, 1.8 MHz, Commonwealth, RoLo, NFD, Low Power, IOTA and others), which have their own exchanges. Use Custom /
+none for these, or add a preset as below. Rules change from year to year: check the current rules before a contest.
+
+### Adding a preset
+Presets live in `contest_presets.py` in the `PRESETS` dictionary; the picker, the exchange check and the export all
+read it, so adding an entry is enough — no UI changes. Example:
+
+```python
+("my_contest", {
+    "label": "My Contest",               # text in the picker
+    "contest": "MY-CONTEST",             # Cabrillo CONTEST: name ("" = leave as typed)
+    "rule": lu.RULE_BAND,                # RULE_BAND, RULE_BAND_MODE or RULE_ONCE
+    "sent": "fixed",                     # "serial" (Auto serial) or "fixed"
+    "sent_default": "14",                # first fixed value offered (fixed only)
+    "sent_hint": "your CQ zone",         # placeholder in Exch Sent
+    "rcvd": "cq_zone",                   # check: serial, cq_zone, itu_zone_or_society,
+                                         #        state_province or cq_zone_qth
+    "rcvd_hint": "CQ zone 1–40",         # placeholder in Exch Rcvd
+    "exch_tokens": 1,                    # exchange fields in the Cabrillo QSO line
+    "categories": {"CATEGORY-MODE": "CW"},   # optional export dialog defaults
+    "mode_codes": {"PSK63": "PS"},       # optional mode code overrides
+    "summary": "RST + CQ zone; once per band.",
+    "sources": ["https://example.org/rules"],   # where the rules were checked
+    "checked": "2026-12-18",             # date checked
+}),
+```
+
+New received-exchange checks go in the `CHECKS` dictionary (a function that returns `None` when the exchange looks
+right, or a short message). `validate_presets()` reports missing or unknown fields; the test suite runs it.
+
 ## Exporting a Cabrillo log
 Contest organisers want logs in **Cabrillo 3.0** format. On the **Log** tab press **Export Cabrillo…** (Contest
 section). The dialog has:
@@ -141,6 +204,9 @@ How the QSO lines are written (choices made for you):
 
 After the export a summary shows the QSOs written, the dupes (included or left out), QSOs per band, both file paths
 and any warnings: missing frequency, missing exchange or RST, missing mode, non-ASCII text, or QSOs with no time.
+
+With a contest preset chosen (see [Contest presets](#contest-presets)) the contest name, categories, exchange fields
+and mode codes follow that preset; with Custom / none the layout is exactly as described above.
 
 Check the log with the contest's own robot or checker before the deadline: Ham Logger writes the general template,
 and a few contests want their own exchange layout or extra header tags.
