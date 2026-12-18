@@ -1,15 +1,16 @@
 [general]
 name=Ham Logger
 qgisMinimumVersion=3.22
-description=Amateur radio QSO contact logger and live spots viewer with great-circle paths, grey line, and beam headings.
-version=0.2.3
-changelog=0.2.3 Home QTH: no silent IO93 default; asks for your location on first open; accepts grid or decimal lat, lon; shows resolved position and a warning when unset or invalid; log/import say when no beam path could be drawn. New Basemap toggle: OpenStreetMap (online) or the QGIS world map (offline), kept at the bottom of the layer list. Fixed 'Save & Rebuild' button label.
+description=Amateur radio QSO contact logger and live spots viewer (POTA, WWFF, SOTA, DX cluster) with great-circle paths, grey line, and beam headings.
+version=0.2.4
+changelog=0.2.4 More live spot sources: WWFF (direct), SOTA, DX cluster, other xOTA programmes (GMA, HEMA, BOTA and more) and RBN skimmers via Spothole, alongside POTA. Tick-box per source (remembered); feeds fetched in parallel, a failing feed keeps its previous spots; duplicate spots merged; approximate DX-cluster positions marked with ≈; Source and Ref columns and spot tooltips; Spothole polled at most every 2 minutes.
+    0.2.3 Home QTH: no silent IO93 default; asks for your location on first open; accepts grid or decimal lat, lon; shows resolved position and a warning when unset or invalid; log/import say when no beam path could be drawn. New Basemap toggle: OpenStreetMap (online) or the QGIS world map (offline), kept at the bottom of the layer list. Fixed 'Save & Rebuild' button label.
     0.2.2 Reliability: POTA request timeout; bad/failed responses keep previous spots; selected spot kept across refresh; GeoPackage write failures reported; ADIF re-import skips duplicates; ADIF byte lengths and cp1252 files handled; NULL never exported; no duplicate layers after plugin reload; toggles reset on new project; band follows frequency.
 author=Your Name
 email=you@example.com
-about=Log amateur radio contacts to a local GeoPackage, import/export ADIF, draw great-circle paths from your Home QTH, view POTA live spots with SP/LP beam headings, toggle Azimuthal Equidistant projection, overlay geodesic distance rings, and display the solar grey line — all from a single QGIS dock widget.
+about=Log amateur radio contacts to a local GeoPackage, import/export ADIF, draw great-circle paths from your Home QTH, view live spots from POTA, WWFF, SOTA, DX clusters and more with SP/LP beam headings, toggle Azimuthal Equidistant projection, overlay geodesic distance rings, and display the solar grey line — all from a single QGIS dock widget.
 category=Vector
-tags=amateur radio,ham,qso,maidenhead,spots,pota,adif,greyline,aeqd
+tags=amateur radio,ham,qso,maidenhead,spots,pota,wwff,sota,dx cluster,adif,greyline,aeqd
 icon=
 experimental=True
 deprecated=False

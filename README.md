@@ -17,6 +17,21 @@ Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip
 - Azimuthal equidistant (AEQD) projection toggle centred on your QTH.
 - Geodesic distance rings (1000, 2500, 5000, 10000, 15000 km).
 - Grey line (solar terminator) overlay with sun position, refreshed every minute.
-- Live Spots tab: POTA activator spots (api.pota.app), optional auto-refresh every 60 s,
-  SP/LP heading and distance per spot, select a spot to highlight its beam, double-click to prefill the log.
-  A request that gets no answer within 20 s is cancelled; on any error the previous spots stay on screen.
+- Live Spots tab: tick the sources you want (remembered between sessions):
+
+  | Source | Where from | Position | On by default |
+  |---|---|---|---|
+  | POTA | api.pota.app (direct) | park, exact | yes |
+  | WWFF | spots.wwff.co (direct) | reference, exact | yes |
+  | SOTA | Spothole aggregator | summit, exact | yes |
+  | DX Cluster | Spothole aggregator | often country centre or home address (marked ≈) | yes |
+  | Other xOTA (GMA, HEMA, BOTA, lighthouses, ZLOTA, …) | Spothole aggregator | usually exact | no |
+  | RBN skimmers | Spothole aggregator | often approximate (≈); very high volume | no |
+
+  Feeds are fetched in parallel, with optional auto-refresh every 60 s. Spothole is asked for its data at most every
+  2 minutes, in one combined request, as its terms of use ask. The same station on the same frequency from two sources
+  is shown once, preferring the programme feed's exact position. Each spot shows SP/LP heading, distance, source and
+  reference; hover for comment, time and spotter. Select a spot to highlight its beam; double-click to prefill the log
+  (with a warning if the grid is only approximate). A feed that gets no answer within 20 s is cancelled; a feed that
+  fails keeps its previous spots while the others update. SOTA comes via Spothole because the SOTA API asks each
+  application developer to register with SOTA first.

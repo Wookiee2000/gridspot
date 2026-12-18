@@ -4,7 +4,8 @@ dock_widget.py — HamLoggerDockWidget
 Provides the complete Ham Logger UI:
   • Quick Log tab  — callsign, freq, band, mode, RST, grid, comment,
                      live SP/LP/distance beam readout, Home QTH, map toggles.
-  • Live Spots tab — POTA JSON spots with SP°/LP°/distance, auto-refresh,
+  • Live Spots tab — POTA, WWFF, SOTA, DX-cluster, other xOTA and RBN spots
+                     (see spot_sources.py) with SP°/LP°/distance, auto-refresh,
                      double-click to pre-fill Quick Log, hover-beam highlight.
 
 Layers managed by this widget:
@@ -20,16 +21,19 @@ Layers managed by this widget:
 import json
 import math
 import os
+import time
 from datetime import datetime, timezone
 
-from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QVariant
+from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QUrlQuery, QVariant
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 from qgis.PyQt.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDockWidget,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -74,12 +78,34 @@ from .adif_utils import (
     format_adif, freq_khz_to_band, latlon_to_maidenhead, maidenhead_to_latlon,
     parse_adif, parse_location,
 )
+from . import spot_sources as ss
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
 POTA_SPOTS_URL = "https://api.pota.app/spot/activator"
+WWFF_SPOTS_URL = "https://spots.wwff.co/static/spots.json"
+SPOTHOLE_SPOTS_URL = "https://spothole.app/api/v3/spots"
+SETTINGS_SOURCES_KEY = "ham_logger/spot_sources"
+
+
+def _plugin_version():
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "metadata.txt"),
+                  encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("version="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "dev"
+
+
+# Spothole asks clients to identify themselves. QGIS rewrites User-Agent,
+# so the plugin also names itself in the Referer header.
+CLIENT_ID = f"QGIS-Ham-Logger/{_plugin_version()}"
+REFERER = f"qgis-plugin://ham_logger/{_plugin_version()}"
 MODES = ["SSB", "CW", "FT8", "FT4", "FM", "RTTY", "PSK31"]
 BANDS = [
     "160m", "80m", "60m", "40m", "30m", "20m",
@@ -87,8 +113,13 @@ BANDS = [
 ]
 SETTINGS_QTH_KEY = "ham_logger/home_qth"
 ROLE_PROPERTY = "ham_logger/role"   # custom layer property used to re-find our layers
-SPOTS_TIMEOUT_MS = 20_000           # abort a hung POTA request after 20 s
+SPOTS_TIMEOUT_MS = 20_000           # abort hung spot requests after 20 s
 DISTANCE_RINGS_KM = [1000, 2500, 5000, 10000, 15000]
+SPOT_COLUMNS = ["Callsign", "Freq", "Mode", "Grid", "SP°", "LP°", "Dist(km)",
+                "Source", "Ref"]
+SPOT_EXTRA_FIELDS = [("ref", QVariant.String), ("ref_name", QVariant.String),
+                     ("comment", QVariant.String), ("spotter", QVariant.String),
+                     ("spot_time", QVariant.String), ("loc_approx", QVariant.Bool)]
 
 # Background map choices: (label, kind).  "osm" needs internet; "world" is
 # the Natural Earth world map bundled with every QGIS install (offline).
@@ -176,16 +207,22 @@ class HamLoggerDockWidget(QDockWidget):
         self.sun_layer       = None   # subsolar point (memory)
 
         # Async network request guard + watchdog for hung requests
-        self._active_reply = None
-        self._reply_timed_out = False
+        self._replies = {}          # feed -> in-flight QNetworkReply
+        self._timed_out = set()     # feeds aborted by the watchdog
+        self._feed_errors = {}      # feed -> error text from the last fetch
         self.reply_timer = QTimer(self)
         self.reply_timer.setSingleShot(True)
         self.reply_timer.setInterval(SPOTS_TIMEOUT_MS)
         self.reply_timer.timeout.connect(self._on_spots_timeout)
 
-        # Last successfully parsed spot list (lets a Home QTH change
-        # recompute bearings locally instead of re-downloading)
-        self._last_spots = []
+        # Last successfully parsed spots per feed (lets a Home QTH or source
+        # change redraw locally instead of re-downloading; a failed feed
+        # keeps its previous spots)
+        self._feed_spots = {}
+        self._spothole_last = (0.0, ())   # (monotonic time, providers) of last request
+        self._enabled_sources = ss.parse_source_keys(
+            self.settings.value(SETTINGS_SOURCES_KEY, None)
+        )
 
         # CRS to restore after AEQD toggle
         self._previous_crs = None
@@ -201,7 +238,7 @@ class HamLoggerDockWidget(QDockWidget):
         # Timer: live spot auto-refresh (60 s)
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(60_000)
-        self.refresh_timer.timeout.connect(self.fetch_spots)
+        self.refresh_timer.timeout.connect(lambda: self.fetch_spots())
 
         # Timer: grey-line update (60 s)
         self.sun_timer = QTimer(self)
@@ -373,27 +410,41 @@ class HamLoggerDockWidget(QDockWidget):
 
         btn_row = QHBoxLayout()
         self.refresh_btn = QPushButton("Refresh Now")
-        self.refresh_btn.clicked.connect(self.fetch_spots)
+        self.refresh_btn.clicked.connect(lambda: self.fetch_spots())
         self.auto_btn = QPushButton("Start Auto (60s)")
         self.auto_btn.setCheckable(True)
         self.auto_btn.toggled.connect(self.toggle_auto_refresh)
         btn_row.addWidget(self.refresh_btn)
         btn_row.addWidget(self.auto_btn)
 
-        self.spots_status = QLabel("No spots loaded.")
+        # Spot sources: one checkbox each, remembered in settings
+        src_grid = QGridLayout()
+        src_grid.setContentsMargins(0, 0, 0, 0)
+        self.source_checks = {}
+        for i, src in enumerate(ss.SOURCES):
+            cb = QCheckBox(src.label)
+            cb.setToolTip(src.tooltip)
+            cb.setChecked(src.key in self._enabled_sources)
+            cb.toggled.connect(self._on_source_toggled)
+            self.source_checks[src.key] = cb
+            src_grid.addWidget(cb, i // 3, i % 3)
 
-        # 7 columns: Callsign | Freq | Mode | Grid | SP° | LP° | Dist (km)
-        self.spots_table = QTableWidget(0, 7)
-        self.spots_table.setHorizontalHeaderLabels(
-            ["Callsign", "Freq", "Mode", "Grid", "SP°", "LP°", "Dist(km)"]
-        )
-        self.spots_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.spots_status = QLabel("No spots loaded.")
+        self.spots_status.setWordWrap(True)
+
+        # Callsign | Freq | Mode | Grid | SP° | LP° | Dist (km) | Source | Ref
+        self.spots_table = QTableWidget(0, len(SPOT_COLUMNS))
+        self.spots_table.setHorizontalHeaderLabels(SPOT_COLUMNS)
+        header = self.spots_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setStretchLastSection(True)
         self.spots_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.spots_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.spots_table.cellDoubleClicked.connect(self.on_spot_double_clicked)
         self.spots_table.itemSelectionChanged.connect(self.on_spot_selection_changed)
 
         spots_layout.addLayout(btn_row)
+        spots_layout.addLayout(src_grid)
         spots_layout.addWidget(self.spots_status)
         spots_layout.addWidget(self.spots_table)
 
@@ -482,6 +533,12 @@ class HamLoggerDockWidget(QDockWidget):
             return self.spots_layer
         existing = _find_role_layer("spots")
         if existing is not None:
+            # Layer made by an older version: add the newer columns
+            missing = [QgsField(n, t) for n, t in SPOT_EXTRA_FIELDS
+                       if existing.fields().indexFromName(n) < 0]
+            if missing:
+                existing.dataProvider().addAttributes(missing)
+                existing.updateFields()
             self.spots_layer = existing
             return existing
 
@@ -497,7 +554,7 @@ class HamLoggerDockWidget(QDockWidget):
             QgsField("bearing_sp", QVariant.Double),
             QgsField("bearing_lp", QVariant.Double),
             QgsField("distance_km", QVariant.Double),
-        ])
+        ] + [QgsField(n, t) for n, t in SPOT_EXTRA_FIELDS])
         layer.updateFields()
         self._apply_band_symbology(layer, is_line=False)
         self.spots_layer = _register_layer(layer, "spots")
@@ -754,8 +811,8 @@ class HamLoggerDockWidget(QDockWidget):
             status_parts.append("Distance rings updated.")
 
         # Recompute spot bearings locally from the cached spot list
-        if self._last_spots:
-            self._update_spots_layer_and_table(self._last_spots)
+        if any(self._feed_spots.values()):
+            self._render_spots()
             status_parts.append("Spot bearings updated.")
 
         self.log_status.setText(" ".join(status_parts))
@@ -1272,8 +1329,36 @@ class HamLoggerDockWidget(QDockWidget):
         self._highlight_beam_to(QgsPointXY(lon, lat), call)
 
     # -----------------------------------------------------------------------
-    # Live Spots — POTA JSON feed
+    # Live Spots — POTA, WWFF and Spothole (SOTA / DX cluster / xOTA / RBN)
     # -----------------------------------------------------------------------
+
+    @property
+    def _active_reply(self):
+        """Any in-flight spot request (None when idle)."""
+        return next(iter(self._replies.values()), None)
+
+    def enabled_sources(self):
+        return list(self._enabled_sources)
+
+    def set_enabled_sources(self, keys):
+        """Enable exactly *keys* (updates the checkboxes, settings and map)."""
+        keys = ss.parse_source_keys(list(keys))
+        for k, cb in self.source_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(k in keys)
+            cb.blockSignals(False)
+        self._on_source_toggled()
+
+    def _on_source_toggled(self, _checked=None):
+        before = set(self._enabled_sources)
+        self._enabled_sources = [k for k in ss.SOURCE_KEYS if self.source_checks[k].isChecked()]
+        self.settings.setValue(SETTINGS_SOURCES_KEY, ",".join(self._enabled_sources))
+        # Redraw from cache straight away (hides switched-off sources) ...
+        self._render_spots()
+        # ... and fetch any source that was just switched on.
+        added = set(self._enabled_sources) - before
+        if added and (self.auto_btn.isChecked() or any(self._feed_spots.values())):
+            self.fetch_spots(only_feeds=ss.feeds_for(added))
 
     def toggle_auto_refresh(self, enabled):
         if enabled:
@@ -1284,60 +1369,132 @@ class HamLoggerDockWidget(QDockWidget):
             self.auto_btn.setText("Start Auto (60s)")
             self.refresh_timer.stop()
 
-    def fetch_spots(self):
-        if self._active_reply is not None:
-            return  # previous request still in flight
-        self.spots_status.setText("Fetching POTA spots…")
-        req = QNetworkRequest(QUrl(POTA_SPOTS_URL))
+    def _feed_url(self, feed, providers=()):
+        if feed == "pota":
+            return QUrl(POTA_SPOTS_URL)
+        if feed == "wwff":
+            return QUrl(WWFF_SPOTS_URL)
+        url = QUrl(SPOTHOLE_SPOTS_URL)
+        if url.scheme() in ("http", "https"):
+            url.setQuery(QUrlQuery(ss.spothole_query(providers)))
+        return url
+
+    def fetch_spots(self, _checked=False, only_feeds=None):
+        """Request every enabled feed (or just *only_feeds*) in parallel."""
+        if self._replies:
+            return  # previous refresh still in flight
+        feeds = ss.feeds_for(self._enabled_sources)
+        if only_feeds is not None:
+            feeds = [f for f in feeds if f in only_feeds]
+        if not feeds:
+            if not self._enabled_sources:
+                self.spots_status.setText("No spot sources selected — tick at least one.")
+            return
+
+        providers = ss.spothole_providers(self._enabled_sources)
+        if "spothole" in feeds:
+            last_t, last_p = self._spothole_last
+            # Respect Spothole's ~2 minute polling guidance: reuse the cached
+            # result unless the set of requested providers has changed.
+            if (last_p == providers and "spothole" in self._feed_spots
+                    and time.monotonic() - last_t < ss.SPOTHOLE_MIN_INTERVAL_S):
+                feeds.remove("spothole")
+        if not feeds:
+            self._render_spots()
+            return
+
         nam = QgsNetworkAccessManager.instance()
-        self._reply_timed_out = False
-        self._active_reply = nam.get(req)
-        self._active_reply.finished.connect(self._on_spots_reply)
-        # Without a watchdog a stalled connection would leave _active_reply
-        # set forever and silently block every later refresh.
+        self._timed_out = set()
+        for feed in feeds:
+            self._feed_errors.pop(feed, None)
+            req = QNetworkRequest(self._feed_url(feed, providers))
+            req.setRawHeader(b"User-Agent", CLIENT_ID.encode())
+            req.setRawHeader(b"Referer", REFERER.encode())
+            reply = nam.get(req)
+            self._replies[feed] = reply
+            reply.finished.connect(lambda f=feed: self._on_feed_reply(f))
+            if feed == "spothole":
+                self._spothole_last = (time.monotonic(), providers)
+        self.spots_status.setText(
+            "Fetching " + ", ".join(ss.FEED_LABELS[f] for f in feeds) + " spots…"
+        )
+        # Without a watchdog a stalled connection would block every later refresh.
         self.reply_timer.start()
 
     def _on_spots_timeout(self):
-        reply = self._active_reply
-        if reply is not None:
-            self._reply_timed_out = True
-            reply.abort()   # emits finished → _on_spots_reply reports it
+        for feed, reply in list(self._replies.items()):
+            self._timed_out.add(feed)
+            reply.abort()   # emits finished → _on_feed_reply reports it
 
-    def _on_spots_reply(self):
-        self.reply_timer.stop()
-        reply = self._active_reply
-        self._active_reply = None
+    def _on_feed_reply(self, feed):
+        reply = self._replies.pop(feed, None)
         if reply is None:
             return
+        label = ss.FEED_LABELS[feed]
         try:
-            if self._reply_timed_out:
-                self.spots_status.setText(
-                    f"❌ POTA request timed out after {SPOTS_TIMEOUT_MS // 1000} s "
-                    "— showing previous spots."
+            if feed in self._timed_out:
+                self._feed_errors[feed] = (
+                    f"{label} request timed out after {SPOTS_TIMEOUT_MS // 1000} s"
                 )
-                return
-            if reply.error() != QNetworkReply.NoError:
-                self.spots_status.setText(
-                    f"❌ Network error: {reply.errorString()} — showing previous spots."
-                )
-                return
-            status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
-            if status is not None and status != 200:
-                self.spots_status.setText(f"❌ POTA server returned HTTP {status}.")
-                return
-            payload = bytes(reply.readAll()).decode("utf-8", errors="replace")
-            spots = json.loads(payload)
-            # Validate before touching the table/layer so a bad response
-            # never wipes the spots already on screen.
-            if not isinstance(spots, list):
-                raise ValueError("expected a JSON list of spots")
-            spots = [s for s in spots if isinstance(s, dict)]
-            self._last_spots = spots
-            self._update_spots_layer_and_table(spots)
-        except Exception as exc:
-            self.spots_status.setText(f"❌ Parse error: {exc}")
+            elif reply.error() != QNetworkReply.NoError:
+                self._feed_errors[feed] = f"{label} network error: {reply.errorString()}"
+            else:
+                status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+                if status is not None and status != 200:
+                    self._feed_errors[feed] = f"{label} server returned HTTP {status}"
+                else:
+                    payload = bytes(reply.readAll()).decode("utf-8", errors="replace")
+                    try:
+                        # Validate before touching the cache so a bad response
+                        # never wipes the spots already on screen.
+                        self._feed_spots[feed] = ss.NORMALISERS[feed](json.loads(payload))
+                    except Exception as exc:
+                        self._feed_errors[feed] = f"{label} Parse error: {exc}"
         finally:
             reply.deleteLater()
+        if feed in self._feed_errors and feed == "spothole":
+            self._spothole_last = (0.0, ())   # allow an immediate retry
+        if not self._replies:
+            self.reply_timer.stop()
+            self._render_spots()
+
+    def _apply_feed_payload(self, feed, payload):
+        """Normalise a raw feed payload into the cache and redraw (tests/offline)."""
+        self._feed_spots[feed] = ss.NORMALISERS[feed](payload)
+        self._feed_errors.pop(feed, None)
+        self._render_spots()
+
+    def _render_spots(self):
+        """Merge cached feeds for the enabled sources and redraw layer + table."""
+        spots, dupes = ss.merge_spots(self._feed_spots, self._enabled_sources)
+        self._update_spots_layer_and_table(spots)
+        self.spots_status.setText(self._spots_summary(spots, dupes))
+
+    def _spots_summary(self, spots, dupes):
+        lines = []
+        wanted = ss.feeds_for(self._enabled_sources)
+        for feed in wanted:
+            err = self._feed_errors.get(feed)
+            if err:
+                kept = " — showing previous spots." if self._feed_spots.get(feed) else "."
+                lines.append(f"❌ {err}{kept}")
+        counts = {}
+        approx = 0
+        for s in spots:
+            counts[s["source"]] = counts.get(s["source"], 0) + 1
+            approx += s["approx"]
+        if not self._enabled_sources:
+            lines.append("No spot sources selected — tick at least one.")
+        elif any(f in self._feed_spots for f in wanted):
+            per = " · ".join(f"{src.label} {counts[src.label]}" for src in ss.SOURCES
+                             if src.label in counts)
+            msg = f"✔ {len(spots)} live spots" + (f" — {per}" if per else "") + "."
+            if dupes:
+                msg += f" {dupes} duplicate{'s' if dupes != 1 else ''} merged."
+            if approx:
+                msg += f" ≈ {approx} with approximate location."
+            lines.append(msg)
+        return "\n".join(lines) or "No spots loaded."
 
     def _selected_spot_key(self):
         """(callsign, freq) of the selected spot row, or None."""
@@ -1348,11 +1505,13 @@ class HamLoggerDockWidget(QDockWidget):
         return (c.text(), f.text()) if c and f else None
 
     def _update_spots_layer_and_table(self, spots):
+        """Replace the spots layer and table with *spots* (normalised dicts)."""
         layer = self._ensure_spots_layer()
         pr = layer.dataProvider()
         pr.truncate()
+        fields = layer.fields()
 
-        # Remember the selection so a 60 s auto-refresh doesn't drop it
+        # Remember the selection so an auto-refresh doesn't drop it
         keep_key = self._selected_spot_key()
         table = self.spots_table
         table.blockSignals(True)          # no per-row selection callbacks
@@ -1364,60 +1523,53 @@ class HamLoggerDockWidget(QDockWidget):
         rows = []
 
         for spot in spots:
-            call  = spot.get("activator", "")
-            freq  = str(spot.get("frequency", ""))
-            mode  = spot.get("mode", "")
-            grid  = spot.get("grid6") or spot.get("grid4") or ""
-            band  = freq_khz_to_band(freq)
-
-            # Prefer exact lat/lon from API; fall back to grid centroid
-            raw_lat = spot.get("latitude")
-            raw_lon = spot.get("longitude")
-            if raw_lat is not None and raw_lon is not None:
-                try:
-                    lat = float(raw_lat)
-                    lon = float(raw_lon)
-                except (TypeError, ValueError):
-                    lat = lon = None
-            else:
-                lat = lon = None
-
-            if lat is None or lon is None:
-                coords = maidenhead_to_latlon(grid)
-                if coords is None:
-                    continue
-                lat, lon = coords
-
+            lat, lon = spot["lat"], spot["lon"]
+            freq = spot["freq"]
             target_pt = QgsPointXY(lon, lat)
 
-            # Beam heading from Home QTH
             if home_pt is not None:
                 sp, lp, dist = self._bearing_and_distance(home_pt, target_pt)
-                sp_str   = f"{sp:05.1f}"
-                lp_str   = f"{lp:05.1f}"
-                dist_str = f"{dist:.0f}"
+                sp_str, lp_str = f"{sp:05.1f}", f"{lp:05.1f}"
+                dist_str = ("≈" if spot["approx"] else "") + f"{dist:.0f}"
             else:
                 sp = lp = dist = None
                 sp_str = lp_str = dist_str = "—"
 
-            feat = QgsFeature(layer.fields())
+            feat = QgsFeature(fields)
             feat.setGeometry(QgsGeometry.fromPointXY(target_pt))
-            feat.setAttributes([call, freq, band, mode, grid, "POTA", sp, lp, dist])
+            for name, value in (
+                ("callsign", spot["callsign"]), ("freq_khz", freq),
+                ("band", freq_khz_to_band(freq)), ("mode", spot["mode"]),
+                ("grid", spot["grid"]), ("source", spot["source"]),
+                ("bearing_sp", sp), ("bearing_lp", lp), ("distance_km", dist),
+                ("ref", spot["ref"]), ("ref_name", spot["ref_name"]),
+                ("comment", spot["comment"]), ("spotter", spot["spotter"]),
+                ("spot_time", spot["time_utc"]), ("loc_approx", spot["approx"]),
+            ):
+                if fields.indexFromName(name) >= 0:
+                    feat.setAttribute(name, value)
             features.append(feat)
-            rows.append((call, freq, mode, grid, sp_str, lp_str, dist_str, (lat, lon)))
+            rows.append((spot, sp_str, lp_str, dist_str))
 
         # Fill the table in one pass (row count set once, not insertRow per spot)
         restore_row = -1
         try:
             table.setRowCount(len(rows))
-            for r, (call, freq, mode, grid, sp_str, lp_str, dist_str, ll) in enumerate(rows):
-                call_item = QTableWidgetItem(call)
-                call_item.setData(Qt.UserRole, ll)   # precise coords for beam
-                table.setItem(r, 0, call_item)
-                for c, text in enumerate((freq, mode, grid, sp_str, lp_str, dist_str), 1):
-                    table.setItem(r, c, QTableWidgetItem(text))
-                if keep_key == (call, freq):
+            for r, (spot, sp_str, lp_str, dist_str) in enumerate(rows):
+                tip = self._spot_tooltip(spot)
+                cells = (spot["callsign"], spot["freq"], spot["mode"], spot["grid"],
+                         sp_str, lp_str, dist_str, spot["source"], spot["ref"])
+                for c, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    item.setToolTip(tip)
+                    table.setItem(r, c, item)
+                # precise coords for the beam, plus whether they are a guess
+                table.item(r, 0).setData(Qt.UserRole, (spot["lat"], spot["lon"]))
+                table.item(r, 0).setData(Qt.UserRole + 1, spot["approx"])
+                if keep_key == (spot["callsign"], spot["freq"]):
                     restore_row = r
+            if rows:
+                table.resizeColumnsToContents()
             if restore_row >= 0:
                 table.selectRow(restore_row)
         finally:
@@ -1435,7 +1587,22 @@ class HamLoggerDockWidget(QDockWidget):
             self.on_spot_selection_changed()
         else:
             self._clear_highlight_beam()
-        self.spots_status.setText(f"✔ Loaded {len(features)} live POTA spots.")
+
+    @staticmethod
+    def _spot_tooltip(spot):
+        parts = [f"{spot['callsign']} — {spot['source']}"]
+        if spot["ref"]:
+            parts.append(spot["ref"] + (f" {spot['ref_name']}" if spot["ref_name"] else ""))
+        if spot["comment"]:
+            parts.append(f"“{spot['comment']}”")
+        meta = " · ".join(x for x in (spot["time_utc"],
+                                       f"de {spot['spotter']}" if spot["spotter"] else "") if x)
+        if meta:
+            parts.append(meta)
+        if spot["approx"]:
+            parts.append("≈ Location approximate (country centre or home address): "
+                         "check the station's grid before relying on the heading.")
+        return "\n".join(parts)
 
     def on_spot_double_clicked(self, row, _col):
         """Pre-fill Quick Log from the double-clicked spot row."""
@@ -1450,6 +1617,12 @@ class HamLoggerDockWidget(QDockWidget):
             self.mode_combo.setCurrentText(mode)
         self.grid_edit.setText(grid)
         self.tabs.setCurrentIndex(0)   # switch to Quick Log tab
+        call_item = self.spots_table.item(row, 0)
+        if call_item is not None and call_item.data(Qt.UserRole + 1):
+            self.log_status.setText(
+                f"≈ {call}'s grid {grid} is approximate (from a DX-cluster spot) — "
+                "confirm it with the station before logging."
+            )
 
         # Keep the highlight beam visible after switching tabs
         call_item = self.spots_table.item(row, 0)
@@ -1690,13 +1863,12 @@ class HamLoggerDockWidget(QDockWidget):
             QgsProject.instance().layersRemoved.disconnect(self._on_layers_removed)
         except (TypeError, RuntimeError):
             pass
-        reply = self._active_reply
-        if reply is not None:
-            # abort() emits finished() synchronously, which re-enters
-            # _on_spots_reply; detach first so that handler ignores it.
-            self._active_reply = None
+        # abort() emits finished() synchronously, which would re-enter
+        # _on_feed_reply; detach every reply first so it is ignored.
+        replies, self._replies = self._replies, {}
+        for reply in replies.values():
             try:
-                reply.finished.disconnect(self._on_spots_reply)
+                reply.finished.disconnect()
             except (TypeError, RuntimeError):
                 pass
             reply.abort()
