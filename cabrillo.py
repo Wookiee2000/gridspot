@@ -201,13 +201,8 @@ def split_utc(utc):
     return (m.group(1), m.group(2) + m.group(3)) if m else None
 
 
-def in_period(utc, start_utc, end_utc):
-    """True if *utc* is in the inclusive period start_utc..end_utc, compared
-    to the minute (no end = open-ended).  A QSO with no time is never in."""
-    u = str(utc or "")
-    lo = (start_utc or "")[:16]
-    hi = (end_utc or "")[:16]
-    return bool(u) and u[:16] >= lo and (not hi or u[:16] <= hi)
+# Inclusive-to-the-minute test, shared with the live contest dupe check
+in_period = lu.in_period
 
 
 def select_period(records, start_utc, end_utc):

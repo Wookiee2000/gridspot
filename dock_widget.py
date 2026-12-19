@@ -172,6 +172,9 @@ EXCH_SENT_PLACEHOLDER = "e.g. 001 or IO91"
 EXCH_RCVD_PLACEHOLDER = "exchange received"
 # Contest exchange fields (v0.2.9), added to older GeoPackages when missing
 QSO_EXCH_FIELDS = ["exch_sent", "exch_rcvd"]
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]     # not locale-dependent
+MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 WORKED_DEBOUNCE_MS = 250    # pause after typing before the look-up runs
 LOG_SEARCH_DEBOUNCE_MS = 200
 LOG_ALL_BANDS = "All bands"
@@ -705,6 +708,7 @@ class QsoTableModel(QAbstractTableModel):
         self.sort_column, self.sort_order = 0, Qt.DescendingOrder
         self.filters = ("", "", "", None)   # text, band, mode, only-fids
         self.dupes = set()          # fids shaded as contest dupes
+        self.contest_end = None     # contest mode end (UTC ISO) for tooltips
 
     # -- data ------------------------------------------------------------
     def set_records(self, records, dupes=()):
@@ -773,6 +777,9 @@ class QsoTableModel(QAbstractTableModel):
             return DUPE_ROW_COLOUR
         if role == Qt.ToolTipRole and rec.fid in self.dupes:
             return "Contest dupe under the current rule"
+        if (role == Qt.ToolTipRole and self.contest_end
+                and rec.utc and not lu.in_period(rec.utc, None, self.contest_end)):
+            return "After the contest end: not checked for contest dupes"
         return None
 
     def sort(self, column, order=Qt.AscendingOrder):
@@ -1293,6 +1300,16 @@ class GridSpotDockWidget(QDockWidget):
         contest_form.addRow("Preset:", self.contest_preset_combo)
         contest_form.addRow("", self.contest_preset_info)
         contest_form.addRow("Start (UTC):", start_row)
+        # v0.3.2: the contest end (start + the preset's or your own duration);
+        # live dupe checks stop there.  Read-only: set the duration in the
+        # Cabrillo export dialog.
+        self.contest_end_label = QLabel("")
+        self.contest_end_label.setToolTip(
+            "Contest end (UTC, end minute included): the start plus the preset's "
+            "duration, or the duration you last entered for this preset in the "
+            "Cabrillo or ADIF export dialog. QSOs after it are not contest dupes. "
+            "With no duration the contest has no end.")
+        contest_form.addRow("", self.contest_end_label)
         contest_form.addRow("Dupe rule:", self.contest_rule_combo)
         self.export_cabrillo_btn = QPushButton("Export Cabrillo…")
         self.export_cabrillo_btn.setToolTip(
@@ -1373,6 +1390,7 @@ class GridSpotDockWidget(QDockWidget):
         self.contest_preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         self.exch_sent_edit.editingFinished.connect(self._remember_fixed_sent)
         self._update_contest_widgets()
+        self._update_contest_end_label()
         if self.is_contest_on():        # first serial once the panel is up
             QTimer.singleShot(0, self._refresh_serial)
         return tab
@@ -2087,19 +2105,48 @@ class GridSpotDockWidget(QDockWidget):
         dt = self.contest_start_edit.dateTime().toUTC()
         return dt.toString("yyyy-MM-ddTHH:mm:00") + "Z"
 
+    def contest_end_utc(self):
+        """Contest end (v0.3.2) as the log's ISO text, end minute included:
+        start + the duration used for this preset in the export dialogs (or
+        the preset's own).  None when no duration is known (open-ended)."""
+        duration = self._cabrillo_duration(self.contest_preset())
+        return cab.end_from_duration(self.contest_start_utc(), duration)
+
+    def _now_utc(self):
+        return QDateTime.currentDateTimeUtc().toString("yyyy-MM-ddTHH:mm:ss") + "Z"
+
+    def contest_over(self):
+        """True once the current minute is after the contest end."""
+        end = self.contest_end_utc()
+        return bool(end) and not lu.in_period(self._now_utc(), None, end)
+
     def _contest_dupes(self, records=None):
         if not self.is_contest_on():
             return set()
         if records is None:
             records = self.log_model.records
-        return lu.find_dupes(records, self.contest_rule(), self.contest_start_utc())
+        return lu.find_dupes(records, self.contest_rule(), self.contest_start_utc(),
+                             self.contest_end_utc())
 
     def find_dupe(self, call, band, mode):
-        """Earlier QSO in the contest period that makes this one a dupe."""
-        if not self.is_contest_on() or not lu.normalise_call(call):
+        """Earlier QSO in the contest period that makes this one a dupe.
+        After the contest end a new QSO is not a contest QSO: no dupe."""
+        if not self.is_contest_on() or not lu.normalise_call(call) or self.contest_over():
             return None
         return self.log_index().dupe_of(call, band, mode, self.contest_rule(),
-                                        self.contest_start_utc())
+                                        self.contest_start_utc(), self.contest_end_utc())
+
+    def _update_contest_end_label(self):
+        end = cab.parse_utc(self.contest_end_utc())
+        if end is None:
+            text = "No end set"
+        else:
+            text = (f"Ends {end:%H%M}Z {DAY_NAMES[end.weekday()]} {end.day} "
+                    f"{MONTH_NAMES[end.month - 1]}")
+            if end.year != cab.parse_utc(self.contest_start_utc()).year:
+                text += f" {end.year}"
+        self.contest_end_label.setText(text)
+        self.log_model.contest_end = self.contest_end_utc() if self.is_contest_on() else None
 
     def apply_log_filter(self):
         self.log_search_timer.stop()
@@ -2138,8 +2185,9 @@ class GridSpotDockWidget(QDockWidget):
             colour = "palette(text)"
         self.worked_label.setStyleSheet(f"color: {colour}; font-weight: bold;")
         text = info.text(band, mode)
-        if (self.is_contest_on() and not info.is_new
-                and not self.log_index().records_since(call, self.contest_start_utc())):
+        if (self.is_contest_on() and not info.is_new and not self.contest_over()
+                and not self.log_index().records_since(call, self.contest_start_utc(),
+                                                       self.contest_end_utc())):
             text += " · new in this contest"     # worked only before the start
         self.worked_label.setText(text)
 
@@ -2221,6 +2269,7 @@ class GridSpotDockWidget(QDockWidget):
             self._remember_fixed_sent(prev)
         self.settings.setValue(SETTINGS_CONTEST_PRESET_KEY, self.contest_preset())
         self._apply_preset()
+        self._refresh_contest_window()        # the preset's duration sets the end
 
     def preset_popup_text_width(self):
         """Width in pixels of the longest preset name in the drop-down list."""
@@ -2399,6 +2448,7 @@ class GridSpotDockWidget(QDockWidget):
         self._save_cabrillo_settings(v["header"], v["path"])
         self._save_cabrillo_iota(v.get("iota"))
         self._save_cabrillo_period(v, basis, key)
+        self._refresh_contest_window()        # the duration may have changed
         return self.write_cabrillo(v)
 
     def _cabrillo_duration(self, key):
@@ -2514,7 +2564,7 @@ class GridSpotDockWidget(QDockWidget):
 
     def _update_contest_widgets(self):
         on = self.is_contest_on()
-        for w in (self.contest_start_edit, self.contest_now_btn,
+        for w in (self.contest_start_edit, self.contest_now_btn, self.contest_end_label,
                   self.contest_rule_combo, self.log_dupes_check):
             w.setEnabled(on)
         for w in self._exch_widgets:
@@ -2532,12 +2582,17 @@ class GridSpotDockWidget(QDockWidget):
         self.settings.setValue(SETTINGS_CONTEST_RULE_KEY, self.contest_rule())
         if self.is_contest_on():
             self._refresh_serial()   # reads the log the first time
+        self._refresh_contest_window()
+
+    def _refresh_contest_window(self):
+        """Start, end or duration changed: end label, dupes and markers."""
+        self._update_contest_end_label()
         if self._log_index is None:
             return               # nothing read yet: the first look-up computes dupes
         self.log_model.set_dupes(self._contest_dupes())
         self.apply_log_filter()
         self.update_worked_indicator()
-        self._refresh_spot_worked_markers()   # contest mode: since the start
+        self._refresh_spot_worked_markers()   # contest mode: start to end
 
     def _on_tab_changed(self, index):
         if self.tabs.tabText(index) == "Log" and self._log_index is None:
@@ -2569,14 +2624,17 @@ class GridSpotDockWidget(QDockWidget):
         if table.rowCount() == 0:
             return
         index = self.log_index()
-        # contest mode: only QSOs since the contest start count as worked
-        since = self.contest_start_utc() if self.is_contest_on() else None
+        # contest mode: only QSOs in the contest (start to end) count as
+        # worked; once the contest is over, the whole log again
+        live = self.is_contest_on() and not self.contest_over()
+        since = self.contest_start_utc() if live else None
+        end = self.contest_end_utc() if live else None
         for r in range(table.rowCount()):
             call_item, freq_item = table.item(r, 0), table.item(r, 1)
             if call_item is None:
                 continue
             band = freq_khz_to_band(freq_item.text() if freq_item else "")
-            status = index.spot_status(call_item.text(), band, since)
+            status = index.spot_status(call_item.text(), band, since, end)
             item = table.item(r, SPOT_WORKED_COL)
             if item is None:
                 item = QTableWidgetItem()
@@ -2832,6 +2890,7 @@ class GridSpotDockWidget(QDockWidget):
         left_out = []
         if period:
             self._save_cabrillo_period(v, basis, key, prefix=SETTINGS_ADIF_PERIOD_PREFIX)
+            self._refresh_contest_window()    # the duration may have changed
             records, left_out = cab.period_split_dicts(records, v["start_utc"], v["end_utc"])
             if not records:
                 self.log_status.setText(

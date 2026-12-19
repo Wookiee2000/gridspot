@@ -106,18 +106,27 @@ On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
 - **Start (UTC)** — the contest start; only QSOs from this time on count. Ticking Contest mode sets it to now;
   change it if you joined late or are restarting GridSpot mid-contest, or press **Start now**. It is remembered.
   Contacts from earlier contests or ordinary operating, before the start, are never dupes.
+- **Contest end** (from v0.3.2) — shown under the start, e.g. *Ends 2359Z Sun 29 Nov*: the start plus the
+  preset's duration (CQ WW 48 h, RSGB 80m Club Championship 90 minutes and so on), or the duration you last
+  entered for that preset in the Cabrillo or ADIF export dialog. The end minute is included, as in the export.
+  The live dupe checks stop there: QSOs logged after the end are not shaded or warned about as dupes (their
+  tooltip in the Log tab says *After the contest end*), contest QSOs are never dupes of them, and once the end
+  has passed Quick Log gives no DUPE warning and Live Spots counts the whole log again. With no duration (Custom /
+  none, the generic serial-number contest, or a duration of 0) it shows *No end set* and dupes count from the
+  start onwards, as before.
 - **Dupe rule** — *Callsign per band* (the default, and the most common contest rule), *Callsign per band and
   mode*, or *Callsign once only*.
 - When the callsign in Quick Log is a dupe, a red **DUPE** label shows when you worked it and on which band and
   mode. Pressing Log QSO then asks you to confirm: **Log anyway** saves it (marked "dupe, logged anyway" in the
   status line), **Cancel** keeps the form as it is.
-- In the Log tab, dupes since the start are shaded red, the count line shows how many there are, and
+- In the Log tab, dupes in the contest (start to end) are shaded red, the count line shows how many there are, and
   **Show dupes only** lists just them.
 - For dupes the callsign is compared exactly as logged (ignoring case and spaces), so G4ABC/P is *not* a dupe of
   G4ABC — contest rules normally treat a portable station as a different station.
 - **Worked before in contest mode**: the Quick Log line still summarises the whole log ("Worked once — last ..."),
   and adds **· new in this contest** when the station was worked only before the contest start. The Live Spots
-  **Worked** column counts only QSOs since the contest start while Contest mode is on (the whole log otherwise).
+  **Worked** column counts only QSOs in the contest (start to end) while Contest mode is on and the contest has
+  not ended (the whole log otherwise).
 - The contest settings are remembered between sessions; untick Contest mode when the contest is over.
 - **Exchange**: while Contest mode is on, Quick Log shows **Exch Sent** and **Exch Rcvd** for the contest exchange
   (serial number, locator, county code and so on). With **Auto serial** ticked (the default) Exch Sent holds the
