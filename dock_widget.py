@@ -104,7 +104,9 @@ from . import spot_sources as ss
 from . import log_utils as lu
 from . import cabrillo as cab
 from . import contest_presets as cp
-from .cabrillo_dialog import CabrilloExportDialog, TEXT_FIELDS as CAB_TEXT_FIELDS
+from .cabrillo_dialog import (
+    AdifExportDialog, CabrilloExportDialog, TEXT_FIELDS as CAB_TEXT_FIELDS,
+)
 from .migration import NEW_GPKG, OLD_GPKG, migrate_gpkg, migrate_settings
 
 # ---------------------------------------------------------------------------
@@ -163,6 +165,9 @@ SETTINGS_CABRILLO_PERIOD_END_KEY = "gridspot/cabrillo_period/end"
 SETTINGS_CABRILLO_PERIOD_BASIS_KEY = "gridspot/cabrillo_period/basis"
 SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY = "gridspot/cabrillo_period/default_end"
 SETTINGS_CABRILLO_DURATION_PREFIX = "gridspot/cabrillo_duration/"   # + preset key
+SETTINGS_CABRILLO_PERIOD_PREFIX = "gridspot/cabrillo_period/"
+# ADIF export period (v0.3.1): remembered like the Cabrillo one, separately
+SETTINGS_ADIF_PERIOD_PREFIX = "gridspot/adif_period/"     # + start, end, basis...
 EXCH_SENT_PLACEHOLDER = "e.g. 001 or IO91"
 EXCH_RCVD_PLACEHOLDER = "exchange received"
 # Contest exchange fields (v0.2.9), added to older GeoPackages when missing
@@ -2404,12 +2409,14 @@ class GridSpotDockWidget(QDockWidget):
             return max(0, self.settings.value(full, 0, type=int))
         return cp.duration_minutes(key) or 0
 
-    def _cabrillo_period_defaults(self, records, duration):
+    def _cabrillo_period_defaults(self, records, duration,
+                                  prefix=SETTINGS_CABRILLO_PERIOD_PREFIX):
         """(start, end, basis) for the dialog: QDateTime start/end (UTC) and
         the default start text they are based on.  The last period used is
         offered again while the default start is unchanged (same contest);
         otherwise cab.default_period: contest start, then the latest day with
-        exchange data, then the last 24 hours."""
+        exchange data, then the last 24 hours.  *prefix*: settings group of
+        the remembered period (Cabrillo or ADIF export)."""
         now = QDateTime.currentDateTimeUtc()
         now = now.addSecs(60 - now.time().second())      # include this minute
         now_py = datetime.fromtimestamp(now.toSecsSinceEpoch(), timezone.utc)
@@ -2420,13 +2427,12 @@ class GridSpotDockWidget(QDockWidget):
                                            contest_on=self.is_contest_on())
         basis = (s, e)
         st = self.settings
-        if st.value(SETTINGS_CABRILLO_PERIOD_BASIS_KEY, "", type=str) == s:
-            old_e = st.value(SETTINGS_CABRILLO_PERIOD_END_KEY, "", type=str)
+        if st.value(prefix + "basis", "", type=str) == s:
+            old_e = st.value(prefix + "end", "", type=str)
             # an end left at its default (e.g. "now") follows the new default
-            if old_e and old_e != st.value(SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY,
-                                           "", type=str):
+            if old_e and old_e != st.value(prefix + "default_end", "", type=str):
                 e = old_e
-            s = st.value(SETTINGS_CABRILLO_PERIOD_START_KEY, s, type=str) or s
+            s = st.value(prefix + "start", s, type=str) or s
 
         def qdt(text):
             d = QDateTime.fromString(text[:16] + ":00Z", Qt.ISODate)
@@ -2439,12 +2445,11 @@ class GridSpotDockWidget(QDockWidget):
             end = now                    # keep the seconds-free "now + 1 minute"
         return start, end, basis
 
-    def _save_cabrillo_period(self, v, basis, key):
-        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_START_KEY, v["start_utc"])
-        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_END_KEY, v["end_utc"])
-        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_BASIS_KEY, basis[0])
-        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY,
-                               cab.iso_utc(cab.parse_utc(basis[1])))
+    def _save_cabrillo_period(self, v, basis, key, prefix=SETTINGS_CABRILLO_PERIOD_PREFIX):
+        self.settings.setValue(prefix + "start", v["start_utc"])
+        self.settings.setValue(prefix + "end", v["end_utc"])
+        self.settings.setValue(prefix + "basis", basis[0])
+        self.settings.setValue(prefix + "default_end", cab.iso_utc(cab.parse_utc(basis[1])))
         if "duration" in v:
             self.settings.setValue(SETTINGS_CABRILLO_DURATION_PREFIX + key,
                                    int(v["duration"] or 0))
@@ -2781,18 +2786,21 @@ class GridSpotDockWidget(QDockWidget):
         except RuntimeError:
             pass
 
+    def adif_default_scope(self):
+        """"period" in contest mode or with a contest preset that has a
+        duration (as the Cabrillo dialog pre-fills it); else "whole"."""
+        key = self.contest_preset()
+        if self.is_contest_on() or (not cp.is_custom(key) and cp.duration_minutes(key)):
+            return "period"
+        return "whole"
+
     def export_adif(self):
+        """Log tab → Export ADIF…: choose the whole log or a period (UTC),
+        then the file.  Returns the number of QSOs written (None if none)."""
         layer = self._ensure_qso_layer()
         if layer is None or not layer.isValid():
             self.log_status.setText("❌ No QSO layer to export.")
-            return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export ADIF Log", "gridspot_export.adi",
-            "ADIF Files (*.adi *.adif)"
-        )
-        if not path:
-            return
+            return None
 
         names = ["callsign", "utc_datetime", "freq_khz", "band", "mode",
                  "rst_sent", "rst_rcvd", "grid", "comment"]
@@ -2803,14 +2811,54 @@ class GridSpotDockWidget(QDockWidget):
             for f in layer.getFeatures(request)
         ]
 
+        # Period defaults exactly as the Cabrillo dialog (contest start and
+        # preset duration first), remembered separately for ADIF.
+        key = self.contest_preset()
+        duration = self._cabrillo_duration(key)
+        start, end, basis = self._cabrillo_period_defaults(
+            self._all_records(), duration, prefix=SETTINGS_ADIF_PERIOD_PREFIX)
+
+        def count(s, e):
+            inside, left_out = cab.period_split_dicts(records, s, e)
+            return len(inside), len(left_out)
+
+        dlg = AdifExportDialog(self, start, end, len(records), count,
+                               scope=self.adif_default_scope(), duration=duration,
+                               preset_duration=cp.duration_minutes(key) or 0)
+        if dlg.exec_() != AdifExportDialog.Accepted:
+            return None
+        v = dlg.values()
+        period = v["scope"] == "period"
+        left_out = []
+        if period:
+            self._save_cabrillo_period(v, basis, key, prefix=SETTINGS_ADIF_PERIOD_PREFIX)
+            records, left_out = cab.period_split_dicts(records, v["start_utc"], v["end_utc"])
+            if not records:
+                self.log_status.setText(
+                    "No QSOs in the period " + cab.fmt_period(v["start_utc"], v["end_utc"])
+                    + ": nothing was written.")
+                return None
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export ADIF Log", "gridspot_export.adi",
+            "ADIF Files (*.adi *.adif)"
+        )
+        if not path:
+            return None
+
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(format_adif(records))
-            self.log_status.setText(
-                f"✔ Exported {len(records)} QSOs to {os.path.basename(path)}."
-            )
         except OSError as exc:
             self.log_status.setText(f"❌ Could not write ADIF: {exc}")
+            return None
+        msg = f"✔ Exported {len(records)} QSOs to {os.path.basename(path)}."
+        if period:
+            msg = (f"✔ Exported {len(records)} QSOs to {os.path.basename(path)} "
+                   f"({cab.fmt_period(v['start_utc'], v['end_utc'])}; "
+                   f"{len(left_out)} left out).")
+        self.log_status.setText(msg)
+        return len(records)
 
     # -----------------------------------------------------------------------
     # AEQD Projection toggle

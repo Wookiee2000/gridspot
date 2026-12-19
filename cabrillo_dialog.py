@@ -1,6 +1,7 @@
 """
 cabrillo_dialog.py — "Export Cabrillo…" dialog: header fields, contest
-period, "Leave out dupes" and the output file.  The writing itself is in
+period, "Leave out dupes" and the output file; and the "Export ADIF…"
+dialog (whole log or a period), which shares the period rows.  The writing itself is in
 cabrillo.py (pure Python) and GridSpotDockWidget.write_cabrillo().
 """
 
@@ -8,6 +9,7 @@ import os
 
 from qgis.PyQt.QtCore import QDateTime, Qt
 from qgis.PyQt.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDateTimeEdit,
@@ -22,6 +24,7 @@ from qgis.PyQt.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
@@ -76,7 +79,87 @@ def to_log_utc(dt):
     return dt.toUTC().toString("yyyy-MM-ddTHH:mm:00") + "Z"
 
 
-class CabrilloExportDialog(QDialog):
+class PeriodFieldsMixin:
+    """Start (UTC) / Duration / End (UTC) rows shared by the Cabrillo and
+    ADIF export dialogs: 24 h UTC times, both end minutes included, and
+    end = start + duration − 1 minute (the end stays editable)."""
+
+    def _build_period_rows(self, form, start, end, duration, preset_duration,
+                           what="Contest"):
+        """Add the period rows to *form* (a QFormLayout).  Sets start_edit,
+        dur_hours, dur_mins, duration_hint, end_edit and period_note."""
+        self.preset_duration = preset_duration or 0
+        self.start_edit = self._dt_edit(start)
+        self.end_edit = self._dt_edit(end)
+        self.start_edit.setToolTip(f"{what} start (UTC), included. " + PERIOD_TIP)
+        self.end_edit.setToolTip(f"{what} end (UTC), included to the minute. " + PERIOD_TIP)
+        form.addRow("Start (UTC):", self.start_edit)
+        # Duration helper: end = start + duration − 1 minute (the end minute
+        # is included).  Preset durations come from the official rules; type
+        # your own for a club or new contest.  0 h 0 min = not linked.
+        self.dur_hours = QSpinBox()
+        self.dur_hours.setRange(0, 999)
+        self.dur_hours.setSuffix(" h")
+        self.dur_mins = QSpinBox()
+        self.dur_mins.setRange(0, 59)
+        self.dur_mins.setSuffix(" min")
+        h, m = divmod(int(duration or 0), 60)
+        self.dur_hours.setValue(h)
+        self.dur_mins.setValue(m)
+        dur_tip = ("Contest length. Changing the start or the duration sets the end "
+                   "(start + duration, ending on the last included minute); you can "
+                   "still edit the end. Enter your own for a club or new contest; "
+                   "0 h 0 min leaves the end alone.")
+        for w in (self.dur_hours, self.dur_mins):
+            w.setToolTip(dur_tip)
+        self.duration_hint = QLabel(
+            f"(preset: {fmt_duration(self.preset_duration)})" if self.preset_duration
+            else "(enter your own)")
+        dur_row = QHBoxLayout()
+        dur_row.addWidget(self.dur_hours)
+        dur_row.addWidget(self.dur_mins)
+        dur_row.addWidget(self.duration_hint)
+        dur_row.addStretch(1)
+        form.addRow("Duration:", dur_row)
+        form.addRow("End (UTC):", self.end_edit)
+        self.period_note = QLabel("UTC. Start and end minutes are both included.")
+        self.period_note.setToolTip(PERIOD_TIP)
+        form.addRow("", self.period_note)
+
+    def _connect_period(self):
+        self.start_edit.dateTimeChanged.connect(self._apply_duration)
+        self.dur_hours.valueChanged.connect(self._apply_duration)
+        self.dur_mins.valueChanged.connect(self._apply_duration)
+
+    def _dt_edit(self, dt):
+        e = QDateTimeEdit()
+        e.setTimeSpec(Qt.UTC)
+        e.setDisplayFormat(DATETIME_FMT)
+        e.setCalendarPopup(True)
+        e.setDateTime(dt)
+        return e
+
+    def duration_minutes(self):
+        return self.dur_hours.value() * 60 + self.dur_mins.value()
+
+    def set_duration(self, minutes):
+        h, m = divmod(int(minutes or 0), 60)
+        self.dur_mins.setValue(m)
+        self.dur_hours.setValue(h)
+
+    def period_utc(self):
+        """(start, end) as the log's ISO UTC text, to the minute."""
+        return (to_log_utc(self.start_edit.dateTime()),
+                to_log_utc(self.end_edit.dateTime()))
+
+    def _apply_duration(self, *_a):
+        """Start or duration changed: end = start + duration (inclusive)."""
+        minutes = self.duration_minutes()
+        if minutes > 0:
+            self.end_edit.setDateTime(self.start_edit.dateTime().addSecs(minutes * 60 - 60))
+
+
+class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
 
     def __init__(self, parent, values, start, end, rule_label, path, count_fn=None,
                  iota=None, duration=None, preset_duration=None,
@@ -139,42 +222,7 @@ class CabrilloExportDialog(QDialog):
         opts_box = QGroupBox("Export")
         opts = QFormLayout(opts_box)
         opts.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
-        self.start_edit = self._dt_edit(start)
-        self.end_edit = self._dt_edit(end)
-        self.start_edit.setToolTip("Contest start (UTC), included. " + PERIOD_TIP)
-        self.end_edit.setToolTip("Contest end (UTC), included to the minute. " + PERIOD_TIP)
-        opts.addRow("Start (UTC):", self.start_edit)
-        # Duration helper: end = start + duration − 1 minute (the end minute
-        # is included).  Preset durations come from the official rules; type
-        # your own for a club or new contest.  0 h 0 min = not linked.
-        self.dur_hours = QSpinBox()
-        self.dur_hours.setRange(0, 999)
-        self.dur_hours.setSuffix(" h")
-        self.dur_mins = QSpinBox()
-        self.dur_mins.setRange(0, 59)
-        self.dur_mins.setSuffix(" min")
-        h, m = divmod(int(duration or 0), 60)
-        self.dur_hours.setValue(h)
-        self.dur_mins.setValue(m)
-        dur_tip = ("Contest length. Changing the start or the duration sets the end "
-                   "(start + duration, ending on the last included minute); you can "
-                   "still edit the end. Enter your own for a club or new contest; "
-                   "0 h 0 min leaves the end alone.")
-        for w in (self.dur_hours, self.dur_mins):
-            w.setToolTip(dur_tip)
-        self.duration_hint = QLabel(
-            f"(preset: {fmt_duration(self.preset_duration)})" if self.preset_duration
-            else "(enter your own)")
-        dur_row = QHBoxLayout()
-        dur_row.addWidget(self.dur_hours)
-        dur_row.addWidget(self.dur_mins)
-        dur_row.addWidget(self.duration_hint)
-        dur_row.addStretch(1)
-        opts.addRow("Duration:", dur_row)
-        opts.addRow("End (UTC):", self.end_edit)
-        self.period_note = QLabel("UTC. Start and end minutes are both included.")
-        self.period_note.setToolTip(PERIOD_TIP)
-        opts.addRow("", self.period_note)
+        self._build_period_rows(opts, start, end, duration, preset_duration)
         opts.addRow("Dupe rule:", QLabel(f"{rule_label} (from Contest mode)"))
         self.dupes_check = QCheckBox("Leave out dupes")
         self.dupes_check.setChecked(False)
@@ -227,9 +275,7 @@ class CabrilloExportDialog(QDialog):
         lay.addWidget(self.buttons)
         self.resize(600, 860)
 
-        self.start_edit.dateTimeChanged.connect(self._apply_duration)
-        self.dur_hours.valueChanged.connect(self._apply_duration)
-        self.dur_mins.valueChanged.connect(self._apply_duration)
+        self._connect_period()
         self.start_edit.dateTimeChanged.connect(self._update_count)
         self.end_edit.dateTimeChanged.connect(self._update_count)
         self._update_count()
@@ -331,14 +377,6 @@ class CabrilloExportDialog(QDialog):
         box.exec_()
         return box.clickedButton() is export_btn
 
-    def _dt_edit(self, dt):
-        e = QDateTimeEdit()
-        e.setTimeSpec(Qt.UTC)
-        e.setDisplayFormat(DATETIME_FMT)
-        e.setCalendarPopup(True)
-        e.setDateTime(dt)
-        return e
-
     # -- values ------------------------------------------------------------
     def text(self, tag):
         w = self.edits[tag]
@@ -372,14 +410,6 @@ class CabrilloExportDialog(QDialog):
                 "iota": self.iota_values(),
                 "duration": self.duration_minutes()}
 
-    def duration_minutes(self):
-        return self.dur_hours.value() * 60 + self.dur_mins.value()
-
-    def set_duration(self, minutes):
-        h, m = divmod(int(minutes or 0), 60)
-        self.dur_mins.setValue(m)
-        self.dur_hours.setValue(h)
-
     def output_path(self):
         p = self.path_edit.text().strip()
         if p and not os.path.splitext(p)[1]:
@@ -387,12 +417,6 @@ class CabrilloExportDialog(QDialog):
         return p
 
     # -- behaviour ---------------------------------------------------------
-    def _apply_duration(self, *_a):
-        """Start or duration changed: end = start + duration (inclusive)."""
-        minutes = self.duration_minutes()
-        if minutes > 0:
-            self.end_edit.setDateTime(self.start_edit.dateTime().addSecs(minutes * 60 - 60))
-
     def _update_count(self, *_a):
         if self.count_fn is None:
             return
@@ -473,4 +497,119 @@ class CabrilloExportDialog(QDialog):
             n, _d, _o, missing = self.counts
             if not self.confirm_missing_exchange(missing, n):
                 return                      # Cancel: back to the dialog
+        super().accept()
+
+
+class AdifExportDialog(PeriodFieldsMixin, QDialog):
+    """"Export ADIF…": the whole log, or only the QSOs in a period (UTC), e.g.
+    one contest for LoTW, QRZ or Club Log.  The file name is chosen after
+    this dialog, as before."""
+
+    def __init__(self, parent, start, end, total, count_fn=None, scope="whole",
+                 duration=None, preset_duration=None):
+        """*start*/*end*: QDateTime (UTC); *total*: QSOs in the log;
+        *count_fn(start_utc, end_utc)* → (in the period, left out);
+        *scope*: "whole" or "period" to start with; *duration* and
+        *preset_duration*: as for the Cabrillo dialog."""
+        super().__init__(parent)
+        self.setWindowTitle("GridSpot — Export ADIF")
+        self.total = int(total or 0)
+        self.count_fn = count_fn
+        self.counts = None            # (in the period, left out)
+
+        scope_box = QGroupBox("QSOs to export")
+        scope_lay = QVBoxLayout(scope_box)
+        self.whole_radio = QRadioButton("Whole log")
+        self.whole_radio.setToolTip("Every QSO in the log, as before")
+        self.period_radio = QRadioButton("Period")
+        self.period_radio.setToolTip(
+            "Only the QSOs between the start and end (UTC), e.g. one contest "
+            "to upload to LoTW, QRZ or Club Log")
+        self.scope_group = QButtonGroup(self)
+        self.scope_group.addButton(self.whole_radio)
+        self.scope_group.addButton(self.period_radio)
+        scope_lay.addWidget(self.whole_radio)
+        scope_lay.addWidget(self.period_radio)
+
+        self.period_box = QWidget()
+        period_form = QFormLayout(self.period_box)
+        period_form.setContentsMargins(18, 0, 0, 0)
+        period_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        self._build_period_rows(period_form, start, end, duration, preset_duration,
+                                what="Period")
+        scope_lay.addWidget(self.period_box)
+
+        self.count_label = QLabel("")
+        self.count_label.setWordWrap(True)
+        self.period_info_label = self.count_label   # same name as the Cabrillo dialog
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet("color: #C62828; font-weight: bold;")
+        self.error_label.setWordWrap(True)
+        self.buttons = QDialogButtonBox()
+        self.export_btn = self.buttons.addButton("Export…", QDialogButtonBox.AcceptRole)
+        self.buttons.addButton(QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(scope_box)
+        lay.addWidget(self.count_label)
+        lay.addWidget(self.error_label)
+        lay.addStretch(1)
+        lay.addWidget(self.buttons)
+        self.resize(460, 300)
+
+        (self.period_radio if scope == "period" else self.whole_radio).setChecked(True)
+        self._connect_period()
+        self.start_edit.dateTimeChanged.connect(self._update_count)
+        self.end_edit.dateTimeChanged.connect(self._update_count)
+        self.whole_radio.toggled.connect(self._update_count)
+        self._update_count()
+
+    def scope(self):
+        return "period" if self.period_radio.isChecked() else "whole"
+
+    def values(self):
+        start, end = self.period_utc()
+        return {"scope": self.scope(), "start_utc": start, "end_utc": end,
+                "duration": self.duration_minutes()}
+
+    def _update_count(self, *_a):
+        period = self.scope() == "period"
+        self.period_box.setEnabled(period)
+        self.error_label.setText("")
+        if not period:
+            self.counts = None
+            n = self.total
+            self.count_label.setText(
+                f"All {n} QSO{'' if n == 1 else 's'} in the log will be exported.")
+            self.count_label.setStyleSheet("")
+            return
+        if self.count_fn is None:
+            self.count_label.setText("")
+            return
+        n, out = tuple(self.count_fn(*self.period_utc()))[:2]
+        self.counts = (n, out)
+        if n == 0:
+            self.count_label.setText("No QSOs in the period: check the start and end "
+                                     "(UTC). Nothing will be written.")
+            self.count_label.setStyleSheet("color: #C62828;")
+        else:
+            self.count_label.setText(f"{n} to export; {out} outside the period left out.")
+            self.count_label.setStyleSheet("")
+
+    def problems(self):
+        if self.scope() != "period":
+            return []
+        if self.start_edit.dateTime() >= self.end_edit.dateTime():
+            return ["The period must end after it starts."]
+        if self.counts is not None and self.counts[0] == 0:
+            return ["No QSOs in the period (UTC): nothing to export."]
+        return []
+
+    def accept(self):
+        problems = self.problems()
+        if problems:
+            self.error_label.setText(" ".join(problems))
+            return
         super().accept()

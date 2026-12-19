@@ -201,13 +201,19 @@ def split_utc(utc):
     return (m.group(1), m.group(2) + m.group(3)) if m else None
 
 
+def in_period(utc, start_utc, end_utc):
+    """True if *utc* is in the inclusive period start_utc..end_utc, compared
+    to the minute (no end = open-ended).  A QSO with no time is never in."""
+    u = str(utc or "")
+    lo = (start_utc or "")[:16]
+    hi = (end_utc or "")[:16]
+    return bool(u) and u[:16] >= lo and (not hi or u[:16] <= hi)
+
+
 def select_period(records, start_utc, end_utc):
     """QSOs with start_utc <= time <= end_utc, in time order (ties: fid).
     Times are compared to the minute, as Cabrillo logs them."""
-    lo = (start_utc or "")[:16]
-    hi = (end_utc or "")[:16]
-    out = [r for r in records
-           if r.utc and r.utc[:16] >= lo and (not hi or r.utc[:16] <= hi)]
+    out = [r for r in records if in_period(r.utc, start_utc, end_utc)]
     out.sort(key=lambda r: (r.utc, r.fid if r.fid is not None else -1))
     return out
 
@@ -306,6 +312,16 @@ def period_split(records, start_utc, end_utc):
     no_time = [r for r in records if not r.utc]
     outside = [r for r in records if r.utc and id(r) not in ids]
     return PeriodSplit(inside, outside, no_time)
+
+
+def period_split_dicts(records, start_utc, end_utc, key="utc_datetime"):
+    """(inside, left_out) for QSO dicts (ADIF export, v0.3.1): the same
+    inclusive-to-the-minute test as period_split, but the log's order is
+    kept.  QSOs with no time are left out."""
+    inside, left_out = [], []
+    for rec in records:
+        (inside if in_period(rec.get(key), start_utc, end_utc) else left_out).append(rec)
+    return inside, left_out
 
 
 def missing_exchange(period_records):

@@ -34,6 +34,7 @@ checked your log. Layers in projects saved with Ham Logger are still recognised 
   tab, which still switches to Quick Log and fills in the spot as before.
 - ADIF import / export (pure Python, ADIF 3.1.4). Re-importing a file skips QSOs already in the log
   (same callsign, date/time to the minute, band and mode). UTF-8 and Windows-1252 files are both read.
+  Export can write the whole log or only one period, e.g. a contest (v0.3.1, see below).
   The import, and drawing the beam paths for it, runs in the background, so QGIS stays usable on big logs. Progress
   shows in the panel and in the QGIS task bar, and **Cancel import** stops it. The new QSOs are saved in one go:
   cancel or a write error before that point saves nothing. Import and Save & Rebuild are greyed out while it runs,
@@ -336,7 +337,7 @@ A contest runs for a set time, so the export writes only the QSOs inside the per
   CQ WPX single-operator 36 of the 48 hours with off-times of at least 60 minutes, the CQ WW/WPX Classic overlay
   24 hours, and the 12-hour categories of the RSGB Commonwealth and IOTA contests (off-periods of at least 60
   minutes). Export the full period; the organisers apply those rules.
-- **ADIF export** is unchanged: it still writes the whole log.
+- **ADIF export** can use a period too (from v0.3.1): see [ADIF export by period](#adif-export-by-period).
 
 Nominal durations in the presets (official rules checked 2026-12-18):
 
@@ -357,6 +358,22 @@ Nominal durations in the presets (official rules checked 2026-12-18):
 | ARRL DX CW / SSB | 48 h | 0000 Saturday – 2359 Sunday UTC |
 
 The generic serial-number contest and Custom / none have no duration: type your own.
+
+## ADIF export by period
+From v0.3.1, **Export ADIF** opens a small dialog before asking where to save, so you can send just one contest's
+QSOs (or any time window) to LoTW, QRZ.com, Club Log and so on:
+
+- **Whole log** writes every QSO, byte-for-byte as v0.3.0 did (only the `CREATED_TIMESTAMP` differs, as before).
+  It is the default outside contest mode, so nothing changes unless you choose Period.
+- **Period** writes only the QSOs from Start (UTC) to End (UTC). The Start / Duration / End rows work exactly as in
+  the Cabrillo dialog: 24-hour UTC times, both end minutes included, End = start + duration − 1 minute, and End can
+  still be edited. QSOs with no time are left out.
+- In contest mode, or with a contest preset that has a duration, the dialog starts on **Period**, pre-filled from
+  the contest start and the preset's duration, as the Cabrillo dialog is.
+- The dialog shows how many QSOs will be exported and how many outside the period are left out. With no QSOs in
+  the period it says so and nothing is written.
+- The last ADIF period is remembered (separately from the Cabrillo one), in the same way as the Cabrillo period.
+- The file has the same ADIF 3.1.4 header and fields as a whole-log export, in log order.
 
 ### Logs made before v0.2.9
 v0.2.9 adds two text fields, `exch_sent` and `exch_rcvd`, to the QSO Log GeoPackage. An existing log gets them
