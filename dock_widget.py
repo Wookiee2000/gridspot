@@ -153,6 +153,13 @@ IOTA_PRESET = "rsgb_iota"
 SETTINGS_CABRILLO_DIR_KEY = "ham_logger/cabrillo_dir"
 SETTINGS_CONTEST_PRESET_KEY = "ham_logger/contest_preset"
 SETTINGS_PRESET_SENT_PREFIX = "ham_logger/contest_sent/"   # + preset key
+# Cabrillo export period (v0.2.14): last start/end (UTC ISO), the default
+# start they were chosen against, and the duration per preset (minutes).
+SETTINGS_CABRILLO_PERIOD_START_KEY = "ham_logger/cabrillo_period/start"
+SETTINGS_CABRILLO_PERIOD_END_KEY = "ham_logger/cabrillo_period/end"
+SETTINGS_CABRILLO_PERIOD_BASIS_KEY = "ham_logger/cabrillo_period/basis"
+SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY = "ham_logger/cabrillo_period/default_end"
+SETTINGS_CABRILLO_DURATION_PREFIX = "ham_logger/cabrillo_duration/"   # + preset key
 EXCH_SENT_PLACEHOLDER = "e.g. 001 or IO91"
 EXCH_RCVD_PLACEHOLDER = "exchange received"
 # Contest exchange fields (v0.2.9), added to older GeoPackages when missing
@@ -1145,8 +1152,11 @@ class HamLoggerDockWidget(QDockWidget):
         self.contest_start_edit.setTimeSpec(Qt.UTC)
         self.contest_start_edit.setDisplayFormat("yyyy-MM-dd HH:mm 'UTC'")
         self.contest_start_edit.setCalendarPopup(True)
-        self.contest_start_edit.setToolTip("Contest start (UTC). QSOs before it are ignored.")
-        self.contest_now_btn = QPushButton("Now")
+        self.contest_start_edit.setToolTip(
+            "Contest start (UTC, not local time). Set to now when Contest mode is "
+            "switched on; edit it if you joined late or set up early. QSOs before it "
+            "are not dupes and are not counted as worked in this contest.")
+        self.contest_now_btn = QPushButton("Start now")
         self.contest_now_btn.setToolTip("Set the contest start to the current UTC time")
         self.contest_rule_combo = QComboBox()
         for key, label in lu.DUPE_RULES:
@@ -1195,7 +1205,7 @@ class HamLoggerDockWidget(QDockWidget):
         contest_form.addRow(self.contest_check)
         contest_form.addRow("Preset:", self.contest_preset_combo)
         contest_form.addRow("", self.contest_preset_info)
-        contest_form.addRow("Start:", start_row)
+        contest_form.addRow("Start (UTC):", start_row)
         contest_form.addRow("Dupe rule:", self.contest_rule_combo)
         self.export_cabrillo_btn = QPushButton("Export Cabrillo…")
         self.export_cabrillo_btn.setToolTip(
@@ -2040,7 +2050,11 @@ class HamLoggerDockWidget(QDockWidget):
         else:
             colour = "palette(text)"
         self.worked_label.setStyleSheet(f"color: {colour}; font-weight: bold;")
-        self.worked_label.setText(info.text(band, mode))
+        text = info.text(band, mode)
+        if (self.is_contest_on() and not info.is_new
+                and not self.log_index().records_since(call, self.contest_start_utc())):
+            text += " · new in this contest"     # worked only before the start
+        self.worked_label.setText(text)
 
         prev = self.find_dupe(call, band, mode)
         if prev is None:
@@ -2274,25 +2288,84 @@ class HamLoggerDockWidget(QDockWidget):
             return None
         records = self._all_records()
         values = self._cabrillo_defaults()
-        start = self.contest_start_edit.dateTime().toUTC()
-        end = QDateTime.currentDateTimeUtc()
-        end = end.addSecs(60 - end.time().second())       # include this minute
+        key = self.contest_preset()
+        preset_duration = cp.duration_minutes(key) or 0
+        duration = self._cabrillo_duration(key)
+        start, end, basis = self._cabrillo_period_defaults(records, duration)
         rule = self.contest_rule()
 
         def count(s, e):
-            period = cab.select_period(records, s, e)
-            return len(period), len(cab.dupe_entries(period, rule))
+            split = cab.period_split(records, s, e)
+            return (len(split.inside), len(cab.dupe_entries(split.inside, rule)),
+                    len(split.outside) + len(split.no_time),
+                    len(cab.missing_exchange(split.inside)))
 
         dlg = CabrilloExportDialog(self, values, start, end,
                                    self.contest_rule_combo.currentText(),
                                    self._cabrillo_default_path(values), count,
-                                   iota=self._cabrillo_iota_defaults())
+                                   iota=self._cabrillo_iota_defaults(),
+                                   duration=duration, preset_duration=preset_duration,
+                                   exchange_expected=not cp.is_custom(key))
         if dlg.exec_() != CabrilloExportDialog.Accepted:
             return None
         v = dlg.values()
         self._save_cabrillo_settings(v["header"], v["path"])
         self._save_cabrillo_iota(v.get("iota"))
+        self._save_cabrillo_period(v, basis, key)
         return self.write_cabrillo(v)
+
+    def _cabrillo_duration(self, key):
+        """Duration (minutes) for the dialog: the one last used with this
+        preset, else the preset's nominal duration, else 0 (not set)."""
+        full = SETTINGS_CABRILLO_DURATION_PREFIX + key
+        if self.settings.contains(full):
+            return max(0, self.settings.value(full, 0, type=int))
+        return cp.duration_minutes(key) or 0
+
+    def _cabrillo_period_defaults(self, records, duration):
+        """(start, end, basis) for the dialog: QDateTime start/end (UTC) and
+        the default start text they are based on.  The last period used is
+        offered again while the default start is unchanged (same contest);
+        otherwise cab.default_period: contest start, then the latest day with
+        exchange data, then the last 24 hours."""
+        now = QDateTime.currentDateTimeUtc()
+        now = now.addSecs(60 - now.time().second())      # include this minute
+        now_py = datetime.fromtimestamp(now.toSecsSinceEpoch(), timezone.utc)
+        contest_start = (self.contest_start_utc()
+                         if self.is_contest_on()
+                         or self.settings.contains(SETTINGS_CONTEST_START_KEY) else None)
+        s, e, _reason = cab.default_period(records, contest_start, now_py, duration,
+                                           contest_on=self.is_contest_on())
+        basis = (s, e)
+        st = self.settings
+        if st.value(SETTINGS_CABRILLO_PERIOD_BASIS_KEY, "", type=str) == s:
+            old_e = st.value(SETTINGS_CABRILLO_PERIOD_END_KEY, "", type=str)
+            # an end left at its default (e.g. "now") follows the new default
+            if old_e and old_e != st.value(SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY,
+                                           "", type=str):
+                e = old_e
+            s = st.value(SETTINGS_CABRILLO_PERIOD_START_KEY, s, type=str) or s
+
+        def qdt(text):
+            d = QDateTime.fromString(text[:16] + ":00Z", Qt.ISODate)
+            d.setTimeSpec(Qt.UTC)
+            return d
+        start, end = qdt(s), qdt(e)
+        if not start.isValid() or not end.isValid():
+            return self.contest_start_edit.dateTime().toUTC(), now, basis
+        if e == cab.iso_utc(now_py):
+            end = now                    # keep the seconds-free "now + 1 minute"
+        return start, end, basis
+
+    def _save_cabrillo_period(self, v, basis, key):
+        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_START_KEY, v["start_utc"])
+        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_END_KEY, v["end_utc"])
+        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_BASIS_KEY, basis[0])
+        self.settings.setValue(SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY,
+                               cab.iso_utc(cab.parse_utc(basis[1])))
+        if "duration" in v:
+            self.settings.setValue(SETTINGS_CABRILLO_DURATION_PREFIX + key,
+                                   int(v["duration"] or 0))
 
     def write_cabrillo(self, v):
         """Write the Cabrillo log and dupe sheet for dialog values *v* and
@@ -2377,6 +2450,7 @@ class HamLoggerDockWidget(QDockWidget):
         self.log_model.set_dupes(self._contest_dupes())
         self.apply_log_filter()
         self.update_worked_indicator()
+        self._refresh_spot_worked_markers()   # contest mode: since the start
 
     def _on_tab_changed(self, index):
         if self.tabs.tabText(index) == "Log" and self._log_index is None:
@@ -2408,12 +2482,14 @@ class HamLoggerDockWidget(QDockWidget):
         if table.rowCount() == 0:
             return
         index = self.log_index()
+        # contest mode: only QSOs since the contest start count as worked
+        since = self.contest_start_utc() if self.is_contest_on() else None
         for r in range(table.rowCount()):
             call_item, freq_item = table.item(r, 0), table.item(r, 1)
             if call_item is None:
                 continue
             band = freq_khz_to_band(freq_item.text() if freq_item else "")
-            status = index.spot_status(call_item.text(), band)
+            status = index.spot_status(call_item.text(), band, since)
             item = table.item(r, SPOT_WORKED_COL)
             if item is None:
                 item = QTableWidgetItem()

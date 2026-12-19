@@ -79,8 +79,9 @@ The Live Spots table has a **Worked** column: *New* (green) for a station you ha
 ## Contest mode
 On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
 
-- **Start** (UTC) — only QSOs from this time on count. Ticking Contest mode sets it to now; change it if you
-  joined late or are restarting Ham Logger mid-contest, or press **Now**.
+- **Start (UTC)** — the contest start; only QSOs from this time on count. Ticking Contest mode sets it to now;
+  change it if you joined late or are restarting Ham Logger mid-contest, or press **Start now**. It is remembered.
+  Contacts from earlier contests or ordinary operating, before the start, are never dupes.
 - **Dupe rule** — *Callsign per band* (the default, and the most common contest rule), *Callsign per band and
   mode*, or *Callsign once only*.
 - When the callsign in Quick Log is a dupe, a red **DUPE** label shows when you worked it and on which band and
@@ -90,6 +91,9 @@ On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
   **Show dupes only** lists just them.
 - For dupes the callsign is compared exactly as logged (ignoring case and spaces), so G4ABC/P is *not* a dupe of
   G4ABC — contest rules normally treat a portable station as a different station.
+- **Worked before in contest mode**: the Quick Log line still summarises the whole log ("Worked once — last ..."),
+  and adds **· new in this contest** when the station was worked only before the contest start. The Live Spots
+  **Worked** column counts only QSOs since the contest start while Contest mode is on (the whole log otherwise).
 - The contest settings are remembered between sessions; untick Contest mode when the contest is over.
 - **Exchange**: while Contest mode is on, Quick Log shows **Exch Sent** and **Exch Rcvd** for the contest exchange
   (serial number, locator, county code and so on). With **Auto serial** ticked (the default) Exch Sent holds the
@@ -237,8 +241,9 @@ section). The dialog has:
   Soapbox and an optional Claimed score. Everything you enter is remembered for next time.
 - **IOTA header lines** (RSGB IOTA preset only, while Contest is RSGB-IOTA): station type, island name, IOTA reference,
   operating time and Newcomer — see "IOTA header lines" under Contest presets.
-- **Period**: defaults to the contest start time from Contest mode until now; the line beside "Leave out dupes"
-  shows how many QSOs and dupes fall in it.
+- **Start (UTC)**, **Duration** and **End (UTC)**: the contest period — see [Contest period](#contest-period).
+  The line beside "Leave out dupes" shows how many QSOs and dupes fall in it, and the line below how many will be
+  exported and how many outside the period are left out.
 - **Leave out dupes** (off by default): normally dupes are left in the log — the organisers' checking software
   removes them without penalty, while a QSO you remove wrongly is lost. Tick it only if the rules ask for it.
 - **Save as**: by default `<CALL>_<CONTEST>.log` in the folder you last used (your home folder the first time).
@@ -277,6 +282,58 @@ and mode codes follow that preset; with Custom / none the layout is exactly as d
 
 Check the log with the contest's own robot or checker before the deadline: Ham Logger writes the general template,
 and a few contests want their own exchange layout or extra header tags.
+
+### Contest period
+A contest runs for a set time, so the export writes only the QSOs inside the period you give, never the whole log
+(and not the Log tab's search or filters).
+
+- **UTC**: Start and End are UTC, as the QSO times are stored (Quick Log records UTC; ADIF import reads
+  `QSO_DATE`/`TIME_ON`, which are UTC). Do not enter local time — in the UK, add nothing in winter but take an
+  hour off BST in summer.
+- **Inclusive, to the minute**: a QSO logged in the start minute or the end minute is exported. A 48-hour contest
+  from 0000 Saturday therefore ends at **2359** Sunday; the IARU HF Championship (1200 Saturday to 1159 Sunday)
+  ends at 1159.
+- **Defaults**, in this order: (1) the contest start recorded in Contest mode — to now while the contest is on (or
+  start + duration once that has passed); with Contest mode off, it is used only if QSOs with an exchange were
+  logged since it, ending at the last of them; (2) otherwise the first and last QSO on the most recent UTC day that
+  has exchange data; (3) otherwise the last 24 hours. The period you export with is remembered and offered again
+  while the default start is the same (same contest); an end you left at its default follows the new default.
+- **Duration**: hours and minutes. Changing the start or the duration sets End = start + duration (the last
+  included minute); you can still edit End afterwards. 0 h 0 min leaves End alone. A preset fills in the
+  contest's nominal length where the official rules state it; for a club contest, a new contest or Custom / none,
+  type your own. The duration is remembered per preset.
+- **Before exporting** the dialog shows the number of QSOs to be exported and the number outside the period that
+  are left out. A period with no QSOs cannot be exported (Export shows why and nothing is written). If some QSOs in
+  the period have no received exchange (while others have one, or a preset is chosen), Export asks first:
+  **Export anyway** or **Cancel**.
+- **Dupes**: the dupe sheet and **Leave out dupes** look only at QSOs inside the period, so a station worked in an
+  earlier contest or in ordinary operating is not a dupe. The header and per-band summary count only the exported
+  QSOs; Ham Logger does not calculate a score (CLAIMED-SCORE is what you type).
+- **Operating-time limits are not enforced**: some contests limit how long you may operate inside the period, e.g.
+  CQ WPX single-operator 36 of the 48 hours with off-times of at least 60 minutes, the CQ WW/WPX Classic overlay
+  24 hours, and the 12-hour categories of the RSGB Commonwealth and IOTA contests (off-periods of at least 60
+  minutes). Export the full period; the organisers apply those rules.
+- **ADIF export** is unchanged: it still writes the whole log.
+
+Nominal durations in the presets (official rules checked 2026-12-18):
+
+| Preset | Duration | Period in the rules |
+|---|---|---|
+| RSGB 80m Club Championship | 90 min | 2000–2130 UTC (Feb/Mar), 1900–2030 UTC (Apr–Jul) |
+| RSGB 80m Autumn Series | 90 min | 90-minute sessions |
+| RSGB AFS CW / SSB | 4 h | 1300–1700 UTC |
+| RSGB 1.8 MHz | 3 h | 2000–2300 UTC |
+| RSGB Commonwealth (BERU) | 24 h | 1000–1000 UTC |
+| RSGB International Low Power | 7 h | 0900–1200 and 1300–1600 UTC (the 1200–1300 break is not enforced) |
+| RSGB CW Field Day | 24 h | 1500–1500 UTC |
+| RSGB SSB Field Day | 24 h | 1300–1300 UTC |
+| RSGB IOTA | 24 h | 1200–1200 UTC |
+| CQ WW DX SSB / CW, CQ WW RTTY | 48 h | 0000 Saturday – 2359 Sunday UTC |
+| CQ WPX SSB / CW | 48 h | 0000 Saturday – 2359 Sunday UTC |
+| IARU HF Championship | 24 h | 1200 Saturday – 1159 Sunday UTC |
+| ARRL DX CW / SSB | 48 h | 0000 Saturday – 2359 Sunday UTC |
+
+The generic serial-number contest and Custom / none have no duration: type your own.
 
 ### Logs made before v0.2.9
 v0.2.9 adds two text fields, `exch_sent` and `exch_rcvd`, to the QSO Log GeoPackage. An existing log gets them

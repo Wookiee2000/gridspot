@@ -23,6 +23,7 @@ from qgis.PyQt.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -59,6 +60,17 @@ IOTA_LOCATION_LABELS = [
 ]
 
 
+PERIOD_TIP = ("Contest period in UTC (not local time). Both ends are included, to "
+              "the minute: a QSO logged during the end minute is exported.")
+
+
+def fmt_duration(minutes):
+    """90 → '1 h 30 min', 2880 → '48 h', 45 → '45 min'."""
+    h, m = divmod(int(minutes or 0), 60)
+    return " ".join(x for x in (f"{h} h" if h else "", f"{m} min" if m else "") if x) \
+        or "0 min"
+
+
 def to_log_utc(dt):
     """QDateTime → the log's ISO text, to the minute."""
     return dt.toUTC().toString("yyyy-MM-ddTHH:mm:00") + "Z"
@@ -67,14 +79,22 @@ def to_log_utc(dt):
 class CabrilloExportDialog(QDialog):
 
     def __init__(self, parent, values, start, end, rule_label, path, count_fn=None,
-                 iota=None):
+                 iota=None, duration=None, preset_duration=None,
+                 exchange_expected=False):
         """*values*: header tag → text; *start*/*end*: QDateTime (UTC);
-        *count_fn(start_utc, end_utc)* → (QSOs, dupes) for the info line;
+        *count_fn(start_utc, end_utc)* → (QSOs, dupes) or (QSOs, dupes,
+        outside, missing exchange) for the info line;
         *iota*: starting values for the IOTA group (RSGB IOTA preset only;
-        None = no IOTA group)."""
+        None = no IOTA group); *duration*: minutes in the Duration fields
+        (0/None = not set); *preset_duration*: the preset's nominal duration
+        (shown as a hint); *exchange_expected*: warn about QSOs in the period
+        with no received exchange even if none has one (a preset is in use)."""
         super().__init__(parent)
         self.setWindowTitle("Ham Logger — Export Cabrillo log")
         self.count_fn = count_fn
+        self.exchange_expected = exchange_expected
+        self.preset_duration = preset_duration or 0
+        self.counts = None            # (in period, dupes, outside, missing exchange)
         self.edits, self.combos = {}, {}
 
         form_widget = QWidget()
@@ -121,11 +141,40 @@ class CabrilloExportDialog(QDialog):
         opts.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         self.start_edit = self._dt_edit(start)
         self.end_edit = self._dt_edit(end)
-        period_row = QHBoxLayout()
-        period_row.addWidget(self.start_edit, 1)
-        period_row.addWidget(QLabel("to"))
-        period_row.addWidget(self.end_edit, 1)
-        opts.addRow("Period:", period_row)
+        self.start_edit.setToolTip("Contest start (UTC), included. " + PERIOD_TIP)
+        self.end_edit.setToolTip("Contest end (UTC), included to the minute. " + PERIOD_TIP)
+        opts.addRow("Start (UTC):", self.start_edit)
+        # Duration helper: end = start + duration − 1 minute (the end minute
+        # is included).  Preset durations come from the official rules; type
+        # your own for a club or new contest.  0 h 0 min = not linked.
+        self.dur_hours = QSpinBox()
+        self.dur_hours.setRange(0, 999)
+        self.dur_hours.setSuffix(" h")
+        self.dur_mins = QSpinBox()
+        self.dur_mins.setRange(0, 59)
+        self.dur_mins.setSuffix(" min")
+        h, m = divmod(int(duration or 0), 60)
+        self.dur_hours.setValue(h)
+        self.dur_mins.setValue(m)
+        dur_tip = ("Contest length. Changing the start or the duration sets the end "
+                   "(start + duration, ending on the last included minute); you can "
+                   "still edit the end. Enter your own for a club or new contest; "
+                   "0 h 0 min leaves the end alone.")
+        for w in (self.dur_hours, self.dur_mins):
+            w.setToolTip(dur_tip)
+        self.duration_hint = QLabel(
+            f"(preset: {fmt_duration(self.preset_duration)})" if self.preset_duration
+            else "(enter your own)")
+        dur_row = QHBoxLayout()
+        dur_row.addWidget(self.dur_hours)
+        dur_row.addWidget(self.dur_mins)
+        dur_row.addWidget(self.duration_hint)
+        dur_row.addStretch(1)
+        opts.addRow("Duration:", dur_row)
+        opts.addRow("End (UTC):", self.end_edit)
+        self.period_note = QLabel("UTC. Start and end minutes are both included.")
+        self.period_note.setToolTip(PERIOD_TIP)
+        opts.addRow("", self.period_note)
         opts.addRow("Dupe rule:", QLabel(f"{rule_label} (from Contest mode)"))
         self.dupes_check = QCheckBox("Leave out dupes")
         self.dupes_check.setChecked(False)
@@ -140,6 +189,9 @@ class CabrilloExportDialog(QDialog):
         dupes_row.addStretch(1)
         dupes_row.addWidget(self.count_label)
         opts.addRow("", dupes_row)
+        self.period_info_label = QLabel("")
+        self.period_info_label.setWordWrap(True)
+        opts.addRow(self.period_info_label)       # spans the row: room for the text
 
         self.path_edit = QLineEdit(path)
         self.browse_btn = QPushButton("Browse…")
@@ -175,6 +227,9 @@ class CabrilloExportDialog(QDialog):
         lay.addWidget(self.buttons)
         self.resize(600, 860)
 
+        self.start_edit.dateTimeChanged.connect(self._apply_duration)
+        self.dur_hours.valueChanged.connect(self._apply_duration)
+        self.dur_mins.valueChanged.connect(self._apply_duration)
         self.start_edit.dateTimeChanged.connect(self._update_count)
         self.end_edit.dateTimeChanged.connect(self._update_count)
         self._update_count()
@@ -314,7 +369,16 @@ class CabrilloExportDialog(QDialog):
                 "end_utc": to_log_utc(self.end_edit.dateTime()),
                 "leave_out_dupes": self.dupes_check.isChecked(),
                 "path": self.output_path(),
-                "iota": self.iota_values()}
+                "iota": self.iota_values(),
+                "duration": self.duration_minutes()}
+
+    def duration_minutes(self):
+        return self.dur_hours.value() * 60 + self.dur_mins.value()
+
+    def set_duration(self, minutes):
+        h, m = divmod(int(minutes or 0), 60)
+        self.dur_mins.setValue(m)
+        self.dur_hours.setValue(h)
 
     def output_path(self):
         p = self.path_edit.text().strip()
@@ -323,13 +387,55 @@ class CabrilloExportDialog(QDialog):
         return p
 
     # -- behaviour ---------------------------------------------------------
+    def _apply_duration(self, *_a):
+        """Start or duration changed: end = start + duration (inclusive)."""
+        minutes = self.duration_minutes()
+        if minutes > 0:
+            self.end_edit.setDateTime(self.start_edit.dateTime().addSecs(minutes * 60 - 60))
+
     def _update_count(self, *_a):
         if self.count_fn is None:
             return
-        n, d = self.count_fn(to_log_utc(self.start_edit.dateTime()),
-                             to_log_utc(self.end_edit.dateTime()))
+        got = tuple(self.count_fn(to_log_utc(self.start_edit.dateTime()),
+                                  to_log_utc(self.end_edit.dateTime())))
+        n, d = got[0], got[1]
+        outside, missing = (got[2], got[3]) if len(got) >= 4 else (None, 0)
+        self.counts = (n, d, outside, missing)
         self.count_label.setText(f"{n} QSO{'' if n == 1 else 's'} in the period, "
                                  f"{d} dupe{'' if d == 1 else 's'}")
+        info = []
+        if outside is not None:
+            info.append(f"{n} to export; {outside} outside the period left out.")
+        if self._warn_missing():
+            info.append(f"{missing} in the period with no received exchange.")
+        if n == 0:
+            info.append("No QSOs in the period: check the start and end (UTC).")
+        self.period_info_label.setText(" ".join(info))
+        self.period_info_label.setStyleSheet(
+            "color: #C62828;" if n == 0 else ("color: #B26A00;" if self._warn_missing()
+                                              else ""))
+
+    def _warn_missing(self):
+        """Missing-exchange warning applies: some QSOs in the period have no
+        received exchange, and either others do or a preset expects one."""
+        if not self.counts:
+            return False
+        n, _d, _o, missing = self.counts
+        return missing > 0 and (missing < n or self.exchange_expected)
+
+    def confirm_missing_exchange(self, missing, total):
+        """Ask about QSOs with no received exchange: True = export anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Ham Logger — missing exchange")
+        box.setText(f"{missing} of the {total} QSOs in the period have no received "
+                    "exchange. The organisers' checking may not credit them.")
+        box.setInformativeText("Export anyway?")
+        export_btn = box.addButton("Export anyway", QMessageBox.AcceptRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is export_btn
 
     def _browse(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save Cabrillo log", self.output_path(),
@@ -345,6 +451,8 @@ class CabrilloExportDialog(QDialog):
             out.append("Enter the contest name (e.g. RSGB-80M-CC).")
         if self.start_edit.dateTime() >= self.end_edit.dateTime():
             out.append("The period must end after it starts.")
+        elif self.counts is not None and self.counts[0] == 0:
+            out.append("No QSOs in the period (UTC): nothing to export.")
         if not self.output_path():
             out.append("Choose where to save the log.")
         elif not os.path.isdir(os.path.dirname(os.path.abspath(self.output_path()))):
@@ -360,5 +468,9 @@ class CabrilloExportDialog(QDialog):
         if iota is not None:
             warnings = cab.iota_warnings(iota, self.header())
             if warnings and not self.confirm_iota(warnings):
+                return                      # Cancel: back to the dialog
+        if self._warn_missing():
+            n, _d, _o, missing = self.counts
+            if not self.confirm_missing_exchange(missing, n):
                 return                      # Cancel: back to the dialog
         super().accept()

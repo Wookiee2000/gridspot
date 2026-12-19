@@ -153,9 +153,19 @@ class LogIndex:
         mode_n = sum(1 for r in recs if _mode(r.mode) == m) if m else 0
         return WorkedInfo(len(recs), last, band_n, slot_n, mode_n)
 
-    def spot_status(self, call, band):
-        """SPOT_NEW, SPOT_NEW_BAND or SPOT_WORKED for a spotted station."""
+    def records_since(self, call, since_utc=None):
+        """QSOs with the base call of *call* at or after *since_utc* (all of
+        them if *since_utc* is empty).  Times compared to the minute."""
         recs = self.records_for(call)
+        if not since_utc:
+            return recs
+        lo = since_utc[:16]
+        return [r for r in recs if r.utc and r.utc[:16] >= lo]
+
+    def spot_status(self, call, band, since_utc=None):
+        """SPOT_NEW, SPOT_NEW_BAND or SPOT_WORKED for a spotted station.
+        With *since_utc* (contest mode) only QSOs since then count."""
+        recs = self.records_since(call, since_utc)
         if not recs:
             return SPOT_NEW
         b = _band(band)

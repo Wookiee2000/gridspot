@@ -27,6 +27,8 @@ exchange check and the Cabrillo export all read it from here.  Fields:
   mode_codes  logged mode → Cabrillo mode code, where the sponsor wants
               something other than the general mapping
   summary     one line describing the exchange, shown under the picker
+  duration    nominal contest length in minutes (optional; only where the
+              official rules state it) for the export dialog's Duration helper
   sources     official pages the exchange, dupe rule and name were checked
               against, and `checked` the date of that check
 
@@ -440,6 +442,47 @@ for _key, _p in PRESETS.items():
     if _key != CUSTOM:
         _p.setdefault("checked", CHECKED)
 
+# Nominal contest durations in minutes (v0.2.14), used only by the export
+# dialog's "Duration" helper (end = start + duration, still editable).  Set
+# ONLY where the official rules state the contest period; all checked
+# 2026-12-18 against the pages in each preset's sources.  Limits on
+# operating time inside the period are not enforced by Ham Logger.
+#   rsgb_80m_cc        90 min: sessions 2000-2130 UTC (Feb/Mar) and 1900-2030
+#                      UTC (Apr-Jul), r80mcc.shtml
+#   rsgb_80m_aut       90 min sessions (80mspcw rules)
+#   rsgb_afs_cw/ssb    4 h: 1300-1700 UTC (afsssb rules)
+#   rsgb_160           3 h: 2000-2300 UTC (1sttopband rules)
+#   rsgb_commonwealth  24 h: 1000-1000 UTC (BERU rules; the 12 h category
+#                      needs off-periods of at least 60 min - not enforced)
+#   rsgb_low_power     7 h span: sessions 0900-1200 and 1300-1600 UTC (LPFD
+#                      rules); the 1200-1300 gap is not enforced
+#   rsgb_nfd           24 h: 1500-1500 UTC (NFD rules)
+#   rsgb_ssb_fd        24 h: 1300-1300 UTC (SSBNFD rules)
+#   rsgb_iota          24 h: 1200-1200 UTC (iota rules; 12 h category with
+#                      off-periods of at least 60 min - not enforced)
+#   cq_ww_ssb/cw       48 h: 0000 Sat-2359 Sun UTC (cqww.com/rules.htm;
+#                      Classic overlay 24 of the 48 h - not enforced)
+#   cq_ww_rtty         48 h: 0000 Sat-2359 Sun UTC (cqwwrtty.com/rules.htm)
+#   cq_wpx_ssb/cw      48 h: 0000 Sat-2359 Sun UTC (cqwpx.com/rules.htm;
+#                      single-op 36 of 48 h, off-times of 60 min or more -
+#                      not enforced)
+#   iaru_hf            24 h: 1200 Sat-1159 Sun UTC (ARRL IARU-HF-Rules.pdf)
+#   arrl_dx_cw/ssb     48 h: 0000 Sat-2359 Sun UTC (ARRL DX-Rules.pdf)
+# Left unset: "custom" and "serial" (generic; no rules to check against).
+DURATIONS = {
+    "rsgb_80m_cc": 90, "rsgb_80m_aut": 90,
+    "rsgb_afs_cw": 240, "rsgb_afs_ssb": 240,
+    "rsgb_160": 180,
+    "rsgb_commonwealth": 1440, "rsgb_low_power": 420,
+    "rsgb_nfd": 1440, "rsgb_ssb_fd": 1440, "rsgb_iota": 1440,
+    "cq_ww_ssb": 2880, "cq_ww_cw": 2880, "cq_ww_rtty": 2880,
+    "cq_wpx_ssb": 2880, "cq_wpx_cw": 2880,
+    "iaru_hf": 1440,
+    "arrl_dx_cw": 2880, "arrl_dx_ssb": 2880,
+}
+for _key, _minutes in DURATIONS.items():
+    PRESETS[_key]["duration"] = _minutes
+
 # 48 contiguous US states + DC are not used by ARRL DX (DC counts as MD);
 # Canadian provinces/territories as the ARRL DX rules list them.
 US_STATES = set("""AL AZ AR CA CO CT DE FL GA ID IL IN IA KS KY LA ME MD MA MI MN MS MO
@@ -587,6 +630,11 @@ def preset_for_contest(contest):
     return None
 
 
+def duration_minutes(key):
+    """Nominal contest duration in minutes for preset *key* (None if unset)."""
+    return PRESETS.get(key, {}).get("duration")
+
+
 def validate_presets():
     """Problems in PRESETS (for tests and for anyone adding a preset)."""
     problems = []
@@ -610,4 +658,8 @@ def validate_presets():
             problems.append(f"{key}: unknown received-exchange check {p.get('rcvd')!r}")
         if p.get("contest") and not p.get("sources"):
             problems.append(f"{key}: a named contest needs its sources")
+        if "duration" in p and not (isinstance(p["duration"], int)
+                                    and not isinstance(p["duration"], bool)
+                                    and p["duration"] > 0):
+            problems.append(f"{key}: duration must be a positive whole number of minutes")
     return problems

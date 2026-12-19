@@ -27,6 +27,7 @@ Choices (also in README.md):
 import re
 import unicodedata
 from collections import Counter, OrderedDict, namedtuple
+from datetime import datetime, timedelta, timezone
 
 try:                     # inside the plugin package
     from . import log_utils as lu
@@ -257,6 +258,96 @@ def fmt_period(start_utc, end_utc):
         p = split_utc(u)
         return f"{p[0]} {p[1]}" if p else "?"
     return f"{one(start_utc)} to {one(end_utc)} UTC"
+
+
+# ---------------------------------------------------------------------------
+# Contest period (v0.2.14)
+# ---------------------------------------------------------------------------
+# The period is inclusive at both ends, to the minute: a QSO at 23:59:59 on
+# the end minute is in; one at the minute after is out.  All times are UTC.
+
+PeriodSplit = namedtuple("PeriodSplit", "inside outside no_time")
+
+
+def parse_utc(utc):
+    """'2026-12-18T14:05...' or '2026-12-18 14:05' → aware datetime (to the
+    minute), or None."""
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})", str(utc or ""))
+    if not m:
+        return None
+    try:
+        return datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def iso_utc(dt):
+    """Aware or naive (taken as UTC) datetime → '2026-12-18T14:05:00Z'."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:00Z")
+
+
+def end_from_duration(start_utc, minutes):
+    """End of a period that starts at *start_utc* and lasts *minutes*.  The
+    end is inclusive, so a 48 h contest from 0000 Saturday ends at 2359
+    Sunday (start + duration − 1 minute).  None if unusable."""
+    start = parse_utc(start_utc)
+    if start is None or not minutes or minutes <= 0:
+        return None
+    return iso_utc(start + timedelta(minutes=int(minutes) - 1))
+
+
+def period_split(records, start_utc, end_utc):
+    """PeriodSplit(inside, outside, no_time): QSOs inside the inclusive
+    period (as select_period), outside it, and with no usable time."""
+    inside = select_period(records, start_utc, end_utc)
+    ids = {id(r) for r in inside}
+    no_time = [r for r in records if not r.utc]
+    outside = [r for r in records if r.utc and id(r) not in ids]
+    return PeriodSplit(inside, outside, no_time)
+
+
+def missing_exchange(period_records):
+    """QSOs in the period with no received exchange."""
+    return [r for r in period_records if not str(r.exch_rcvd or "").strip()]
+
+
+def default_period(records, contest_start=None, now=None, duration=None,
+                   contest_on=True):
+    """(start_utc, end_utc, reason) for the export dialog.
+
+    1. contest mode's recorded start.  With contest mode on: start → start +
+       duration (end minute included), or → now when there is no duration or
+       that end is still to come.  With contest mode off, the recorded start
+       is used only if QSOs with exchange data were logged since it: the end
+       is then the latest of those (capped at start + duration);
+    2. else the earliest and latest QSO on the most recent UTC day that has
+       contest exchange data;
+    3. else the last 24 hours.
+    reason is "contest_start", "exchange_day" or "last_24h"."""
+    now = now or datetime.now(timezone.utc)
+    now_min = now.replace(second=0, microsecond=0)
+    with_exch = [r for r in records if parse_utc(r.utc)
+                 and (str(r.exch_rcvd or "").strip() or str(r.exch_sent or "").strip())]
+    cs = parse_utc(contest_start)
+    if cs is not None:
+        start = iso_utc(cs)
+        cap = parse_utc(end_from_duration(start, duration)) if duration else None
+        if contest_on:
+            end = min(x for x in (cap, now_min) if x is not None)
+            return start, iso_utc(max(end, cs)), "contest_start"
+        since = [parse_utc(r.utc) for r in with_exch if parse_utc(r.utc) >= cs]
+        if since:
+            end = max(since)
+            if cap is not None:
+                end = min(end, cap)
+            return start, iso_utc(max(end, cs)), "contest_start"
+    if with_exch:
+        day = max(r.utc[:10] for r in with_exch)
+        times = sorted(parse_utc(r.utc) for r in with_exch if r.utc[:10] == day)
+        return iso_utc(times[0]), iso_utc(times[-1]), "exchange_day"
+    return iso_utc(now_min - timedelta(hours=24)), iso_utc(now_min), "last_24h"
 
 
 # ---------------------------------------------------------------------------
