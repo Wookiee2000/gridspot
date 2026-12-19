@@ -32,7 +32,7 @@ exchange check and the Cabrillo export all read it from here.  Fields:
   sources     official pages the exchange, dupe rule and name were checked
               against, and `checked` the date of that check
 
-The "custom" preset changes nothing: Ham Logger behaves exactly as v0.2.9.
+The "custom" preset changes nothing: GridSpot behaves exactly as v0.2.9.
 """
 
 import re
@@ -446,7 +446,7 @@ for _key, _p in PRESETS.items():
 # dialog's "Duration" helper (end = start + duration, still editable).  Set
 # ONLY where the official rules state the contest period; all checked
 # 2026-12-18 against the pages in each preset's sources.  Limits on
-# operating time inside the period are not enforced by Ham Logger.
+# operating time inside the period are not enforced by GridSpot.
 #   rsgb_80m_cc        90 min: sessions 2000-2130 UTC (Feb/Mar) and 1900-2030
 #                      UTC (Apr-Jul), r80mcc.shtml
 #   rsgb_80m_aut       90 min sessions (80mspcw rules)

@@ -1,14 +1,37 @@
-# Ham Logger — QGIS amateur radio contact logger
+# GridSpot — QGIS amateur radio contact logger
 
-QGIS 3.22+ plugin (tested target: 3.44). Open via Plugins > Ham Logger, or the toolbar button.
+By T Alwyn-Clark (G7JRD), g7jrd@hotmail.com. GridSpot was called Ham Logger up to v0.2.14.
+
+QGIS 3.22+ plugin (tested target: 3.44). Open via Plugins > GridSpot, or the toolbar button.
 
 ## Install
-Plugins > Manage and Install Plugins > Install from ZIP > choose `ham_logger.zip`, then enable "Ham Logger".
-(Or copy the `ham_logger` folder into your QGIS profile's `python/plugins/` folder and restart QGIS.)
+Plugins > Manage and Install Plugins > Install from ZIP > choose `gridspot.zip`, then enable "GridSpot".
+(Or copy the `gridspot` folder into your QGIS profile's `python/plugins/` folder and restart QGIS.)
+
+## Upgrading from Ham Logger
+GridSpot lives in a new plugin folder (`gridspot`), so QGIS treats it as a separate plugin from Ham Logger.
+1. Install `gridspot.zip` as above and enable GridSpot. Leave Ham Logger installed for now.
+2. On its first start GridSpot copies your Ham Logger settings (Home QTH, spot sources, contest settings and so on)
+   to its own, if it has no settings yet, and copies your log `ham_logger_qsos.gpkg` to `gridspot_qsos.gpkg` in the
+   same profile folder, if that file does not exist yet. A message in the QGIS message bar says when the log was
+   copied. The old file is only read, never moved, changed or deleted, and the copy is made safely even if Ham Logger
+   still has the log open. Nothing is copied again on later starts.
+3. Open the Log tab and check your QSOs are all there.
+4. Then uninstall Ham Logger (Plugins > Manage and Install Plugins > Installed > Ham Logger > Uninstall Plugin).
+
+**While both are installed and enabled you get two docks** (Ham Logger and GridSpot), each with its own log file;
+QSOs logged in Ham Logger after GridSpot made its copy are not copied across. Uninstall Ham Logger once you have
+checked your log. Layers in projects saved with Ham Logger are still recognised by GridSpot.
 
 ## Features
 - Quick Log tab: log QSOs (callsign, freq kHz, band auto-filled, mode, RST sent/rcvd, Maidenhead grid, comment)
-  into a GeoPackage at `<QGIS profile>/ham_logger_qsos.gpkg` (layer `qso_log`).
+  into a GeoPackage at `<QGIS profile>/gridspot_qsos.gpkg` (layer `qso_log`).
+- **Pick spot** on the Quick Log tab (from v0.3.0), just below the Beam readout: click it, then click a spot (or a logged
+  QSO) on the map. The call, frequency and mode, locator, short-path and long-path bearing and distance appear in a
+  line beside the button, and you stay on Quick Log. Only empty Quick Log fields are filled in (the mode only when the
+  callsign was empty too), so nothing you have typed is overwritten; the line says which of your fields were kept.
+  Esc or a right-click on the map stops picking. It is the same map tool as **Pick spot on map** on the Live Spots
+  tab, which still switches to Quick Log and fills in the spot as before.
 - ADIF import / export (pure Python, ADIF 3.1.4). Re-importing a file skips QSOs already in the log
   (same callsign, date/time to the minute, band and mode). UTF-8 and Windows-1252 files are both read.
   The import, and drawing the beam paths for it, runs in the background, so QGIS stays usable on big logs. Progress
@@ -80,7 +103,7 @@ The Live Spots table has a **Worked** column: *New* (green) for a station you ha
 On the **Log** tab, tick **Contest mode** to be warned about duplicate contacts.
 
 - **Start (UTC)** — the contest start; only QSOs from this time on count. Ticking Contest mode sets it to now;
-  change it if you joined late or are restarting Ham Logger mid-contest, or press **Start now**. It is remembered.
+  change it if you joined late or are restarting GridSpot mid-contest, or press **Start now**. It is remembered.
   Contacts from earlier contests or ordinary operating, before the start, are never dupes.
 - **Dupe rule** — *Callsign per band* (the default, and the most common contest rule), *Callsign per band and
   mode*, or *Callsign once only*.
@@ -111,7 +134,7 @@ the picker's tooltip gives the full name, and the line under the picker starts w
 
 - **Exch Sent**: either Auto serial (001, 002, …) or your own fixed exchange — your CQ zone (14 for the UK), ITU zone
   (27 for the UK), *zone DX* for CQ WW RTTY, or your power for ARRL DX. Change it if you operate from elsewhere (or
-  type your society, e.g. RSGB, as an IARU HQ station); Ham Logger remembers your own value for each preset.
+  type your society, e.g. RSGB, as an IARU HQ station); GridSpot remembers your own value for each preset.
 - **Exch Rcvd**: the hint in the field shows what to copy, and the received exchange is checked when you log. A CQ
   zone must be 1–40, an ITU zone 1–90 (or a society abbreviation), a serial digits only, an ARRL DX exchange a US
   state or Canadian province, and CQ WW RTTY a zone plus state/province or DX. A doubtful exchange only brings up a
@@ -149,7 +172,7 @@ Notes on the RSGB presets (v0.2.11; all rules checked on 2026-12-18 against the 
 
 - **Exch Sent with your own part**: for 1.8 MHz, Low Power, Commonwealth and IOTA, Exch Sent is the automatic serial
   followed by your own fixed part — your district code (e.g. `001 NL`), your power (`001 5W`), `HQ` for a Commonwealth
-  HQ station, or your IOTA reference (`001 EU-005`). Type it once after the serial; Ham Logger keeps it with each new
+  HQ station, or your IOTA reference (`001 EU-005`). Type it once after the serial; GridSpot keeps it with each new
   serial and remembers it for that preset. Leave it empty if you have none (non-UK stations in the 1.8 MHz contest,
   non-HQ stations in the Commonwealth, mainland stations in IOTA).
 - **Cabrillo fillers**: where the second exchange field is empty, the export writes the hyphens the RSGB examples use
@@ -182,7 +205,7 @@ Notes on the RSGB presets (v0.2.11; all rules checked on 2026-12-18 against the 
   warning with **Export anyway** / **Cancel**. Values are remembered for next time.
 
   **Still chosen on the RSGB upload page**: the multi-operator categories **MULTI-1** and **MULTI-2**. They need a
-  transmitter number (0 or 1) at the end of every QSO line, which Ham Logger does not record, so the export warns
+  transmitter number (0 or 1) at the end of every QSO line, which GridSpot does not record, so the export warns
   when CATEGORY-OPERATOR is MULTI-OP. The RSGB page also says the header is overwritten by what you enter in the log
   robot when you upload, so check the robot's dialogue.
 - Mixed-mode contests (1.8 MHz in February, IOTA) let you work a station once on CW and once on SSB on each band,
@@ -248,9 +271,9 @@ section). The dialog has:
   removes them without penalty, while a QSO you remove wrongly is lost. Tick it only if the rules ask for it.
 - **Save as**: by default `<CALL>_<CONTEST>.log` in the folder you last used (your home folder the first time).
 
-Ham Logger writes two files:
+GridSpot writes two files:
 
-- the **Cabrillo log** (`.log`): `START-OF-LOG: 3.0`, the header tags (`CREATED-BY: Ham Logger <version>`, contest,
+- the **Cabrillo log** (`.log`): `START-OF-LOG: 3.0`, the header tags (`CREATED-BY: GridSpot <version>`, contest,
   callsign, categories and the rest), one `QSO:` line per contact in time order, then `END-OF-LOG:`.
 - the **dupe sheet** (`<name>_dupes.txt`): contest, callsign, period and dupe rule, then the calls worked on each
   band (each band and mode, under the "per band and mode" rule) in alphabetical order with counts, then every dupe
@@ -280,7 +303,7 @@ and any warnings: missing frequency, missing exchange or RST, missing mode, non-
 With a contest preset chosen (see [Contest presets](#contest-presets)) the contest name, categories, exchange fields
 and mode codes follow that preset; with Custom / none the layout is exactly as described above.
 
-Check the log with the contest's own robot or checker before the deadline: Ham Logger writes the general template,
+Check the log with the contest's own robot or checker before the deadline: GridSpot writes the general template,
 and a few contests want their own exchange layout or extra header tags.
 
 ### Contest period
@@ -308,7 +331,7 @@ A contest runs for a set time, so the export writes only the QSOs inside the per
   **Export anyway** or **Cancel**.
 - **Dupes**: the dupe sheet and **Leave out dupes** look only at QSOs inside the period, so a station worked in an
   earlier contest or in ordinary operating is not a dupe. The header and per-band summary count only the exported
-  QSOs; Ham Logger does not calculate a score (CLAIMED-SCORE is what you type).
+  QSOs; GridSpot does not calculate a score (CLAIMED-SCORE is what you type).
 - **Operating-time limits are not enforced**: some contests limit how long you may operate inside the period, e.g.
   CQ WPX single-operator 36 of the 48 hours with off-times of at least 60 minutes, the CQ WW/WPX Classic overlay
   24 hours, and the 12-hour categories of the RSGB Commonwealth and IOTA contests (off-periods of at least 60

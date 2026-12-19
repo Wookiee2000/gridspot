@@ -1,5 +1,5 @@
 """
-log_utils.py — pure-Python log matching for Ham Logger (no QGIS imports).
+log_utils.py — pure-Python log matching for GridSpot (no QGIS imports).
 
   • normalise_call / base_call — callsign comparison rules
   • LogIndex                   — "worked before" look-ups over the whole log

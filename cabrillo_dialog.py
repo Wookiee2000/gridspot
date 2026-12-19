@@ -1,7 +1,7 @@
 """
 cabrillo_dialog.py — "Export Cabrillo…" dialog: header fields, contest
 period, "Leave out dupes" and the output file.  The writing itself is in
-cabrillo.py (pure Python) and HamLoggerDockWidget.write_cabrillo().
+cabrillo.py (pure Python) and GridSpotDockWidget.write_cabrillo().
 """
 
 import os
@@ -90,7 +90,7 @@ class CabrilloExportDialog(QDialog):
         (shown as a hint); *exchange_expected*: warn about QSOs in the period
         with no received exchange even if none has one (a preset is in use)."""
         super().__init__(parent)
-        self.setWindowTitle("Ham Logger — Export Cabrillo log")
+        self.setWindowTitle("GridSpot — Export Cabrillo log")
         self.count_fn = count_fn
         self.exchange_expected = exchange_expected
         self.preset_duration = preset_duration or 0
@@ -322,7 +322,7 @@ class CabrilloExportDialog(QDialog):
         """Ask about doubtful IOTA values: True = export anyway."""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Ham Logger — IOTA header lines")
+        box.setWindowTitle("GridSpot — IOTA header lines")
         box.setText("\n".join(warnings))
         box.setInformativeText("Export anyway?")
         export_btn = box.addButton("Export anyway", QMessageBox.AcceptRole)
@@ -427,7 +427,7 @@ class CabrilloExportDialog(QDialog):
         """Ask about QSOs with no received exchange: True = export anyway."""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Ham Logger — missing exchange")
+        box.setWindowTitle("GridSpot — missing exchange")
         box.setText(f"{missing} of the {total} QSOs in the period have no received "
                     "exchange. The organisers' checking may not credit them.")
         box.setInformativeText("Export anyway?")

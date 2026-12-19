@@ -1,7 +1,7 @@
 """
-dock_widget.py — HamLoggerDockWidget
+dock_widget.py — GridSpotDockWidget
 
-Provides the complete Ham Logger UI:
+Provides the complete GridSpot UI:
   • Quick Log tab  — callsign, freq, band, mode, RST, grid, comment,
                      live SP/LP/distance beam readout, Home QTH, map toggles.
   • Live Spots tab — POTA, WWFF, SOTA, DX-cluster, other xOTA and RBN spots
@@ -63,6 +63,7 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import (
     NULL,
+    Qgis,
     QgsApplication,
     QgsCategorizedSymbolRenderer,
     QgsCoordinateReferenceSystem,
@@ -104,6 +105,7 @@ from . import log_utils as lu
 from . import cabrillo as cab
 from . import contest_presets as cp
 from .cabrillo_dialog import CabrilloExportDialog, TEXT_FIELDS as CAB_TEXT_FIELDS
+from .migration import NEW_GPKG, OLD_GPKG, migrate_gpkg, migrate_settings
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -112,7 +114,7 @@ from .cabrillo_dialog import CabrilloExportDialog, TEXT_FIELDS as CAB_TEXT_FIELD
 POTA_SPOTS_URL = "https://api.pota.app/spot/activator"
 WWFF_SPOTS_URL = "https://spots.wwff.co/static/spots.json"
 SPOTHOLE_SPOTS_URL = "https://spothole.app/api/v3/spots"
-SETTINGS_SOURCES_KEY = "ham_logger/spot_sources"
+SETTINGS_SOURCES_KEY = "gridspot/spot_sources"
 
 
 def _plugin_version():
@@ -129,37 +131,38 @@ def _plugin_version():
 
 # Spothole asks clients to identify themselves. QGIS rewrites User-Agent,
 # so the plugin also names itself in the Referer header.
-CLIENT_ID = f"QGIS-Ham-Logger/{_plugin_version()}"
-REFERER = f"qgis-plugin://ham_logger/{_plugin_version()}"
+CLIENT_ID = f"QGIS-GridSpot/{_plugin_version()}"
+REFERER = f"qgis-plugin://gridspot/{_plugin_version()}"
 MODES = ["SSB", "CW", "FT8", "FT4", "FM", "RTTY", "PSK31", "PSK63"]
 BANDS = [
     "160m", "80m", "60m", "40m", "30m", "20m",
     "17m", "15m", "12m", "10m", "6m", "2m", "70cm",
 ]
-SETTINGS_QTH_KEY = "ham_logger/home_qth"
-ROLE_PROPERTY = "ham_logger/role"   # custom layer property used to re-find our layers
+SETTINGS_QTH_KEY = "gridspot/home_qth"
+ROLE_PROPERTY = "gridspot/role"   # custom layer property used to re-find our layers
+OLD_ROLE_PROPERTY = "ham_logger/role"   # same tag in projects saved by Ham Logger
 SPOTS_TIMEOUT_MS = 20_000           # abort hung spot requests after 20 s
 DISTANCE_RINGS_KM = [1000, 2500, 5000, 10000, 15000]
 SPOT_COLUMNS = ["Callsign", "Freq", "Mode", "Grid", "SP°", "LP°", "Dist(km)",
                 "Source", "Ref", "Worked"]
 SPOT_WORKED_COL = 9
-SETTINGS_CONTEST_ON_KEY = "ham_logger/contest_on"
-SETTINGS_CONTEST_START_KEY = "ham_logger/contest_start"
-SETTINGS_CONTEST_RULE_KEY = "ham_logger/contest_rule"
-SETTINGS_CONTEST_SERIAL_KEY = "ham_logger/contest_auto_serial"
-SETTINGS_CABRILLO_PREFIX = "ham_logger/cabrillo/"      # + header tag, e.g. CONTEST
-SETTINGS_CABRILLO_IOTA_PREFIX = "ham_logger/cabrillo_iota/"   # + location, island_name...
+SETTINGS_CONTEST_ON_KEY = "gridspot/contest_on"
+SETTINGS_CONTEST_START_KEY = "gridspot/contest_start"
+SETTINGS_CONTEST_RULE_KEY = "gridspot/contest_rule"
+SETTINGS_CONTEST_SERIAL_KEY = "gridspot/contest_auto_serial"
+SETTINGS_CABRILLO_PREFIX = "gridspot/cabrillo/"      # + header tag, e.g. CONTEST
+SETTINGS_CABRILLO_IOTA_PREFIX = "gridspot/cabrillo_iota/"   # + location, island_name...
 IOTA_PRESET = "rsgb_iota"
-SETTINGS_CABRILLO_DIR_KEY = "ham_logger/cabrillo_dir"
-SETTINGS_CONTEST_PRESET_KEY = "ham_logger/contest_preset"
-SETTINGS_PRESET_SENT_PREFIX = "ham_logger/contest_sent/"   # + preset key
+SETTINGS_CABRILLO_DIR_KEY = "gridspot/cabrillo_dir"
+SETTINGS_CONTEST_PRESET_KEY = "gridspot/contest_preset"
+SETTINGS_PRESET_SENT_PREFIX = "gridspot/contest_sent/"   # + preset key
 # Cabrillo export period (v0.2.14): last start/end (UTC ISO), the default
 # start they were chosen against, and the duration per preset (minutes).
-SETTINGS_CABRILLO_PERIOD_START_KEY = "ham_logger/cabrillo_period/start"
-SETTINGS_CABRILLO_PERIOD_END_KEY = "ham_logger/cabrillo_period/end"
-SETTINGS_CABRILLO_PERIOD_BASIS_KEY = "ham_logger/cabrillo_period/basis"
-SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY = "ham_logger/cabrillo_period/default_end"
-SETTINGS_CABRILLO_DURATION_PREFIX = "ham_logger/cabrillo_duration/"   # + preset key
+SETTINGS_CABRILLO_PERIOD_START_KEY = "gridspot/cabrillo_period/start"
+SETTINGS_CABRILLO_PERIOD_END_KEY = "gridspot/cabrillo_period/end"
+SETTINGS_CABRILLO_PERIOD_BASIS_KEY = "gridspot/cabrillo_period/basis"
+SETTINGS_CABRILLO_PERIOD_DEFAULT_END_KEY = "gridspot/cabrillo_period/default_end"
+SETTINGS_CABRILLO_DURATION_PREFIX = "gridspot/cabrillo_duration/"   # + preset key
 EXCH_SENT_PLACEHOLDER = "e.g. 001 or IO91"
 EXCH_RCVD_PLACEHOLDER = "exchange received"
 # Contest exchange fields (v0.2.9), added to older GeoPackages when missing
@@ -177,7 +180,7 @@ SPOT_EXTRA_FIELDS = [("ref", QVariant.String), ("ref_name", QVariant.String),
 BASEMAP_OSM = "OpenStreetMap (online)"
 BASEMAP_WORLD = "QGIS world map (offline)"
 BASEMAPS = [BASEMAP_OSM, BASEMAP_WORLD]
-SETTINGS_BASEMAP_KEY = "ham_logger/basemap"
+SETTINGS_BASEMAP_KEY = "gridspot/basemap"
 OSM_XYZ_URI = (
     "type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png"
     "&zmin=0&zmax=19"
@@ -253,8 +256,21 @@ def _find_role_layer(role):
     *role* (e.g. after a plugin reload or when a saved project is reopened),
     so we reuse it instead of adding a duplicate."""
     for lyr in QgsProject.instance().mapLayers().values():
-        if lyr.customProperty(ROLE_PROPERTY) == role and lyr.isValid():
+        if _layer_role(lyr) == role and lyr.isValid():
             return lyr
+    return None
+
+
+def _layer_role(lyr):
+    """The plugin role of *lyr*, or None.  Layers in projects saved by Ham
+    Logger carry the old tag; they are re-tagged with the GridSpot one."""
+    role = lyr.customProperty(ROLE_PROPERTY)
+    if role:
+        return role
+    role = lyr.customProperty(OLD_ROLE_PROPERTY)
+    if role:
+        lyr.setCustomProperty(ROLE_PROPERTY, role)
+        return role
     return None
 
 
@@ -380,8 +396,8 @@ class AdifImportTask(QgsTask):
 
     def __init__(self, data, gpkg_path, layer_name, home_pt, full_rebuild,
                  distance_area, callback, rebuild_only=False):
-        super().__init__("Ham Logger: rebuilding great-circle paths" if rebuild_only
-                         else "Ham Logger: importing ADIF log", QgsTask.CanCancel)
+        super().__init__("GridSpot: rebuilding great-circle paths" if rebuild_only
+                         else "GridSpot: importing ADIF log", QgsTask.CanCancel)
         self.kind = "rebuild" if rebuild_only else "import"
         self.busy_what = "A path rebuild" if rebuild_only else "An ADIF import"
         self.data = data
@@ -595,16 +611,27 @@ PICK_TOLERANCE_PX = 10   # how close (screen pixels) a click must be to a spot
 
 class SpotPickTool(QgsMapTool):
     """Map tool: a left click hands the clicked screen position to *callback*,
-    which finds the nearest plotted spot (or QSO) and selects it."""
+    which finds the nearest plotted spot (or QSO) and selects it.  A right
+    click or Esc calls *cancel_callback* (stop picking)."""
 
-    def __init__(self, canvas, callback):
+    def __init__(self, canvas, callback, cancel_callback=None):
         super().__init__(canvas)
         self._callback = callback
+        self._cancel_callback = cancel_callback
         self.setCursor(Qt.CrossCursor)
 
     def canvasReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._callback(event.pos())
+        elif event.button() == Qt.RightButton and self._cancel_callback:
+            self._cancel_callback()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self._cancel_callback:
+            event.accept()
+            self._cancel_callback()
+        else:
+            event.ignore()
 
 
 # ---------------------------------------------------------------------------
@@ -755,12 +782,14 @@ class QsoTableModel(QAbstractTableModel):
 # Main dock widget
 # ===========================================================================
 
-class HamLoggerDockWidget(QDockWidget):
+class GridSpotDockWidget(QDockWidget):
 
     def __init__(self, iface, parent=None):
-        super().__init__("Ham Logger", parent)
+        super().__init__("GridSpot", parent)
         self.iface = iface
         self.settings = QgsSettings()
+        # Ham Logger -> GridSpot: copy old settings / log before anything reads them
+        self.migration_result = self._migrate_from_ham_logger()
 
         # Managed vector layers
         self.qso_layer       = None   # persistent GeoPackage
@@ -795,6 +824,7 @@ class HamLoggerDockWidget(QDockWidget):
         # "Pick spot on map" tool and the map tool it replaced
         self.pick_tool = None
         self._prev_map_tool = None
+        self._pick_source = None   # "quicklog" / "spots": which button started it
 
         # Distance/bearing engine
         self.distance_area = QgsDistanceArea()
@@ -866,6 +896,38 @@ class HamLoggerDockWidget(QDockWidget):
     # -----------------------------------------------------------------------
     # UI construction
     # -----------------------------------------------------------------------
+
+    def _migrate_from_ham_logger(self):
+        """First start after the rename: copy the Ham Logger settings and QSO
+        log to the GridSpot names (see migration.py; the old data is never
+        moved, changed or deleted).  Returns a dict for tests/diagnostics."""
+        result = {"settings": 0, "gpkg": None, "error": None}
+        try:
+            result["settings"] = migrate_settings(self.settings)
+        except Exception as exc:   # settings are not worth stopping the dock for
+            result["error"] = f"settings: {exc}"
+        folder = QgsApplication.qgisSettingsDirPath()
+        try:
+            result["gpkg"] = migrate_gpkg(folder)
+        except Exception as exc:
+            result["error"] = f"log: {exc}"
+            self._push_message(
+                f"Could not copy your Ham Logger log ({OLD_GPKG}) to {NEW_GPKG}: "
+                f"{exc}. The old file has not been changed; keep Ham Logger "
+                "installed until this is sorted out.", Qgis.Warning, 0)
+            return result
+        if result["gpkg"]:
+            self._push_message(
+                f"Your Ham Logger log was copied to {NEW_GPKG} (the old "
+                f"{OLD_GPKG} is untouched). Check your QSOs are in the Log tab, "
+                "then uninstall Ham Logger.", Qgis.Info, 0)
+        return result
+
+    def _push_message(self, text, level, duration=10):
+        try:
+            self.iface.messageBar().pushMessage("GridSpot", text, level, duration)
+        except Exception:
+            pass
 
     def _build_ui(self):
         container = QWidget()
@@ -944,6 +1006,24 @@ class HamLoggerDockWidget(QDockWidget):
 
         self.beam_label = QLabel("Beam: —")
         self.beam_label.setWordWrap(True)
+        # use the full field width (a word-wrapped label otherwise settles on
+        # a narrow column and breaks "SP … | LP … | km" over two lines)
+        self.beam_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+        # Pick spot without leaving Quick Log (same map tool as Live Spots)
+        self.ql_pick_btn = QPushButton("Pick spot")
+        self.ql_pick_btn.setCheckable(True)
+        self.ql_pick_btn.setToolTip(
+            "Click a spot or logged QSO on the map to see its beam heading here "
+            "without leaving Quick Log. Only empty fields are filled in. "
+            "Esc or right-click cancels."
+        )
+        self.ql_pick_btn.toggled.connect(
+            lambda on: self.toggle_pick_tool(on, source="quicklog"))
+        self.ql_pick_label = QLabel("")
+        self.ql_pick_label.setWordWrap(True)
+        self.ql_pick_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.ql_pick_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         self.comment_edit = QLineEdit()
 
@@ -985,6 +1065,7 @@ class HamLoggerDockWidget(QDockWidget):
         form.addRow(self.exch_rcvd_label, self.exch_rcvd_edit)
         form.addRow("Grid:", self.grid_edit)
         form.addRow("Beam:", self.beam_label)
+        form.addRow(self.ql_pick_btn, self.ql_pick_label)   # button in the label column
         form.addRow("Comment:", self.comment_edit)
 
         # Action buttons
@@ -1042,7 +1123,7 @@ class HamLoggerDockWidget(QDockWidget):
         self.basemap_btn = QPushButton("Basemap")
         self.basemap_btn.setCheckable(True)
         self.basemap_btn.setToolTip(
-            "Show/hide a background map under the Ham Logger layers"
+            "Show/hide a background map under the GridSpot layers"
         )
         self.basemap_combo = QComboBox()
         self.basemap_combo.addItems(BASEMAPS)
@@ -1089,7 +1170,8 @@ class HamLoggerDockWidget(QDockWidget):
             "Click a spot on the map to show its beam heading, as a double-click "
             "in the table does. Clicking one of your logged QSOs shows its heading too."
         )
-        self.pick_btn.toggled.connect(self.toggle_pick_tool)
+        self.pick_btn.toggled.connect(
+            lambda on: self.toggle_pick_tool(on, source="spots"))
         btn_row.addWidget(self.refresh_btn)
         btn_row.addWidget(self.auto_btn)
         btn_row.addWidget(self.pick_btn)
@@ -1305,7 +1387,7 @@ class HamLoggerDockWidget(QDockWidget):
             return existing
 
         gpkg_path = os.path.join(
-            QgsApplication.qgisSettingsDirPath(), "ham_logger_qsos.gpkg"
+            QgsApplication.qgisSettingsDirPath(), NEW_GPKG
         )
         if not os.path.exists(gpkg_path):
             # Bootstrap an empty GeoPackage via a temporary memory layer
@@ -1625,7 +1707,7 @@ class HamLoggerDockWidget(QDockWidget):
                   "AEQD projection are all calculated from this point.")
         text = self.home_qth_edit.text().strip()
         while True:
-            text, ok = QInputDialog.getText(self, "Ham Logger — Home QTH", prompt,
+            text, ok = QInputDialog.getText(self, "GridSpot — Home QTH", prompt,
                                             QLineEdit.Normal, text)
             if not ok:
                 self._refresh_home_qth_info()
@@ -1929,7 +2011,7 @@ class HamLoggerDockWidget(QDockWidget):
             parts = QgsProviderRegistry.instance().decodeUri("ogr", layer.source())
             if parts.get("path"):
                 return parts["path"], parts.get("layerName") or "qso_log"
-        return (os.path.join(QgsApplication.qgisSettingsDirPath(), "ham_logger_qsos.gpkg"),
+        return (os.path.join(QgsApplication.qgisSettingsDirPath(), NEW_GPKG),
                 "qso_log")
 
     def _hook_log_layer(self):
@@ -2072,7 +2154,7 @@ class HamLoggerDockWidget(QDockWidget):
         """Ask before logging a contest dupe.  True = log it anyway."""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Ham Logger — dupe")
+        box.setWindowTitle("GridSpot — dupe")
         box.setText(self._dupe_text(call, prev) + ".")
         box.setInformativeText("Log this QSO anyway?")
         log_btn = box.addButton("Log anyway", QMessageBox.AcceptRole)
@@ -2086,7 +2168,7 @@ class HamLoggerDockWidget(QDockWidget):
         True = log it anyway."""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Ham Logger — exchange")
+        box.setWindowTitle("GridSpot — exchange")
         label = self.contest_preset_combo.currentText()
         rcvd = self.exch_rcvd_edit.text().strip().upper() or "(nothing)"
         box.setText(f"Exchange from {call}: {rcvd} — {problem} ({label}).")
@@ -2370,12 +2452,12 @@ class HamLoggerDockWidget(QDockWidget):
     def write_cabrillo(self, v):
         """Write the Cabrillo log and dupe sheet for dialog values *v* and
         show the summary.  Returns the ExportResult (None if nothing written)."""
-        title = "Ham Logger — Cabrillo export"
+        title = "GridSpot — Cabrillo export"
         records = self._all_records()
         rule = self.contest_rule()
         p = cp.get(self.contest_preset())          # custom: v0.2.9 layout
         result = cab.build_log(records, v["header"], v["start_utc"], v["end_utc"], rule,
-                               v["leave_out_dupes"], f"Ham Logger {_plugin_version()}",
+                               v["leave_out_dupes"], f"GridSpot {_plugin_version()}",
                                exch_tokens=p.get("exch_tokens", 1),
                                mode_codes=p.get("mode_codes"),
                                exch_pad=p.get("exch_pad", "-"),
@@ -2706,7 +2788,7 @@ class HamLoggerDockWidget(QDockWidget):
             return
 
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export ADIF Log", "ham_logger_export.adi",
+            self, "Export ADIF Log", "gridspot_export.adi",
             "ADIF Files (*.adi *.adif)"
         )
         if not path:
@@ -2999,7 +3081,7 @@ class HamLoggerDockWidget(QDockWidget):
         on top while auto-refresh is paused."""
         self._spots_status_base = text
         if self.refresh_paused and self.auto_btn.isChecked():
-            why = ("the Ham Logger panel is hidden" if self._panel_hidden
+            why = ("the GridSpot panel is hidden" if self._panel_hidden
                    else "QGIS is minimised")
             text = f"{self.PAUSED_NOTE} while {why} — resumes when it is shown.\n{text}"
         self.spots_status.setText(text)
@@ -3245,16 +3327,7 @@ class HamLoggerDockWidget(QDockWidget):
 
     def on_spot_double_clicked(self, row, _col):
         """Pre-fill Quick Log from the double-clicked spot row."""
-        call = self.spots_table.item(row, 0).text()
-        freq = self.spots_table.item(row, 1).text()
-        mode = self.spots_table.item(row, 2).text()
-        grid = self.spots_table.item(row, 3).text()
-
-        self.callsign_edit.setText(call)
-        self.freq_edit.setText(freq)
-        if mode in MODES:
-            self.mode_combo.setCurrentText(mode)
-        self.grid_edit.setText(grid)
+        call, _freq, _mode, grid = self._fill_from_spot(row, only_empty=False)
         self.tabs.setCurrentIndex(0)   # switch to Quick Log tab
         call_item = self.spots_table.item(row, 0)
         if call_item is not None and call_item.data(Qt.UserRole + 1):
@@ -3262,34 +3335,95 @@ class HamLoggerDockWidget(QDockWidget):
                 f"≈ {call}'s grid {grid} is approximate (from a DX-cluster spot) — "
                 "confirm it with the station before logging."
             )
+        self._spot_beam(row)   # keep the highlight beam visible after switching tabs
 
-        # Keep the highlight beam visible after switching tabs
+    def _fill_from_spot(self, row, only_empty):
+        """Copy the spot row's call/freq/mode/grid into Quick Log.  With
+        *only_empty* a field the operator has already typed in is kept, and
+        the mode is only set when the callsign was filled in too.
+        Returns (call, freq, mode, grid) of the spot."""
+        call, freq, mode, grid = (self.spots_table.item(row, c).text()
+                                  for c in range(4))
+        filled_call = False
+        for edit, value in ((self.callsign_edit, call), (self.freq_edit, freq),
+                            (self.grid_edit, grid)):
+            if only_empty and edit.text().strip():
+                continue
+            edit.setText(value)
+            filled_call = filled_call or edit is self.callsign_edit
+        if mode in MODES and (filled_call or not only_empty):
+            self.mode_combo.setCurrentText(mode)
+        return call, freq, mode, grid
+
+    def _spot_beam(self, row):
+        """Draw the beam to the spot in *row*; returns (sp, lp, km) or None."""
         call_item = self.spots_table.item(row, 0)
         coords = call_item.data(Qt.UserRole) if call_item else None
-        if coords is not None:
-            lat, lon = coords
-            self._highlight_beam_to(QgsPointXY(lon, lat), call)
+        if coords is None:
+            return None
+        lat, lon = coords
+        target = QgsPointXY(lon, lat)
+        self._highlight_beam_to(target, call_item.text())
+        home_pt = self._get_home_point()
+        return self._bearing_and_distance(home_pt, target) if home_pt else None
 
     # -----------------------------------------------------------------------
     # Pick a spot (or QSO) on the map
     # -----------------------------------------------------------------------
 
-    def toggle_pick_tool(self, enabled):
+    def toggle_pick_tool(self, enabled, source="spots"):
+        """Start/stop the pick tool.  Both "Pick spot" buttons (Quick Log and
+        Live Spots) share it; *source* says which one, so the result is shown
+        on that tab and only that button stays ticked."""
         canvas = self.iface.mapCanvas()
         if enabled:
             if self.pick_tool is None:
-                self.pick_tool = SpotPickTool(canvas, self.pick_at)
+                self.pick_tool = SpotPickTool(canvas, self.pick_at, self.cancel_pick)
                 self.pick_tool.deactivated.connect(self._on_pick_tool_deactivated)
+            self._pick_source = source
+            self._set_pick_buttons(source)
             current = canvas.mapTool()
             if current is not self.pick_tool:
                 self._prev_map_tool = current
             canvas.setMapTool(self.pick_tool)
-            self.spots_status.setText(
-                "Click a spot on the map to show its beam heading. "
-                "Click the button again to stop."
-            )
+            hint = ("Click a spot on the map to show its beam heading. "
+                    "Click the button again, press Esc or right-click to stop.")
+            self.spots_status.setText(hint)
+            if source == "quicklog":
+                self._show_ql_pick("Click a spot or QSO on the map "
+                                   "(Esc or right-click cancels).")
         else:
+            if self._pick_source is not None and source != self._pick_source:
+                return   # the other button took over the tool
+            self._pick_source = None
             self._restore_previous_map_tool()
+            if source == "quicklog" and self.ql_pick_label.text().startswith("Click "):
+                self._show_ql_pick("")
+
+    def _set_pick_buttons(self, source):
+        """Tick only the button for *source* (None = neither), without
+        re-entering toggle_pick_tool."""
+        for btn, name in ((self.ql_pick_btn, "quicklog"), (self.pick_btn, "spots")):
+            try:
+                btn.blockSignals(True)
+                btn.setChecked(name == source)
+                btn.blockSignals(False)
+            except RuntimeError:
+                pass
+
+    def _show_ql_pick(self, text):
+        self.ql_pick_label.setText(text)
+
+    def cancel_pick(self):
+        """Esc / right-click on the map: stop picking, restore the old tool."""
+        if self._pick_source is None and self.pick_tool is None:
+            return
+        self._pick_source = None
+        self._set_pick_buttons(None)
+        self._restore_previous_map_tool()
+        self.spots_status.setText("Pick cancelled.")
+        if self.ql_pick_label.text():
+            self._show_ql_pick("Pick cancelled.")
 
     def _restore_previous_map_tool(self):
         """Hand the canvas back to whatever tool was active before picking."""
@@ -3316,13 +3450,12 @@ class HamLoggerDockWidget(QDockWidget):
             pass
 
     def _on_pick_tool_deactivated(self):
-        """User chose another map tool: untick the button, keep their tool."""
+        """User chose another map tool: untick the buttons, keep their tool."""
         try:
-            if self.pick_btn.isChecked():
+            if self.pick_btn.isChecked() or self.ql_pick_btn.isChecked():
                 self._prev_map_tool = None
-                self.pick_btn.blockSignals(True)
-                self.pick_btn.setChecked(False)
-                self.pick_btn.blockSignals(False)
+                self._pick_source = None
+                self._set_pick_buttons(None)
         except RuntimeError:
             pass
 
@@ -3387,14 +3520,21 @@ class HamLoggerDockWidget(QDockWidget):
         Nearest spot within the tolerance: select its table row and do what a
         double-click on that row does.  Otherwise the nearest logged QSO: show
         its heading and draw the beam.  Returns "spot", "qso" or None.
+
+        Started from Quick Log, a spot pick stays on Quick Log, fills in only
+        the empty fields and shows the heading beside the "Pick spot" button.
         """
+        quicklog = self._pick_source == "quicklog"
         hit = self._nearest_feature_px(self.spots_layer, pixel_pos, tolerance_px)
         if hit is not None:
             row = self._spot_row_for_feature(hit[1])
             if row >= 0:
                 self.spots_table.selectRow(row)
                 self.spots_table.scrollToItem(self.spots_table.item(row, 0))
-                self.on_spot_double_clicked(row, 0)
+                if quicklog:
+                    self._quicklog_spot_pick(row)
+                else:
+                    self.on_spot_double_clicked(row, 0)
                 self.spots_status.setText(
                     f"Picked {self.spots_table.item(row, 0).text()} on the map."
                 )
@@ -3408,6 +3548,8 @@ class HamLoggerDockWidget(QDockWidget):
             home_pt = self._get_home_point()
             if home_pt is None:
                 self.log_status.setText("❌ Set your Home QTH to get a beam heading.")
+                if quicklog:
+                    self._show_ql_pick(f"QSO {call}: set your Home QTH to get a beam heading.")
                 return "qso"
             sp, lp, dist = self._bearing_and_distance(home_pt, target)
             self._highlight_beam_to(target, call)
@@ -3415,12 +3557,40 @@ class HamLoggerDockWidget(QDockWidget):
                    f"{dist:,.0f} km")
             self.log_status.setText(msg)
             self.spots_status.setText(msg)
+            if quicklog:
+                self._show_ql_pick(msg)
             return "qso"
 
-        self.spots_status.setText(
-            f"No spot within {tolerance_px} pixels of the click — zoom in or click closer."
-        )
+        msg = f"No spot within {tolerance_px} pixels of the click — zoom in or click closer."
+        self.spots_status.setText(msg)
+        if quicklog:
+            self._show_ql_pick(msg)
         return None
+
+    def _quicklog_spot_pick(self, row):
+        """Spot picked with the Quick Log button: stay on Quick Log, fill in
+        only empty fields and show the heading line beside the button."""
+        typed = [name for name, edit in (("call", self.callsign_edit),
+                                         ("freq", self.freq_edit),
+                                         ("grid", self.grid_edit))
+                 if edit.text().strip()]
+        call, freq, mode, grid = self._fill_from_spot(row, only_empty=True)
+        bearing = self._spot_beam(row)
+        parts = [call]
+        if freq:
+            parts.append(f"{freq} kHz {mode}".strip())
+        if grid:
+            approx = self.spots_table.item(row, 0).data(Qt.UserRole + 1)
+            parts.append(f"{grid} (approx.)" if approx else grid)
+        if bearing is None:
+            parts.append("set your Home QTH for a heading")
+        else:
+            sp, lp, dist = bearing
+            parts.append(f"SP {sp:05.1f}° | LP {lp:05.1f}° | {dist:,.0f}\u00a0km")
+        text = "Picked " + " · ".join(parts)
+        if typed:
+            text += f" (kept your {', '.join(typed)})"
+        self._show_ql_pick(text)
 
     # -----------------------------------------------------------------------
     # Grey line / sun position
@@ -3663,7 +3833,7 @@ class HamLoggerDockWidget(QDockWidget):
     def _remove_basemap_layers(self):
         project = QgsProject.instance()
         ids = [l.id() for l in project.mapLayers().values()
-               if l.customProperty(ROLE_PROPERTY) == "basemap"]
+               if _layer_role(l) == "basemap"]
         if ids:
             self._removing_basemap = True
             try:
@@ -3683,7 +3853,7 @@ class HamLoggerDockWidget(QDockWidget):
             return
         choice = self.basemap_combo.currentText()
         existing = _find_role_layer("basemap")
-        if existing is not None and existing.customProperty("ham_logger/basemap") == choice:
+        if existing is not None and existing.customProperty("gridspot/basemap") == choice:
             return
         self._remove_basemap_layers()
         layer = self._make_basemap_layer(choice)
@@ -3692,7 +3862,7 @@ class HamLoggerDockWidget(QDockWidget):
             self.log_status.setText(f"❌ Could not load basemap: {choice}.")
             return
         layer.setCustomProperty(ROLE_PROPERTY, "basemap")
-        layer.setCustomProperty("ham_logger/basemap", choice)
+        layer.setCustomProperty("gridspot/basemap", choice)
         project = QgsProject.instance()
         project.addMapLayer(layer, False)
         project.layerTreeRoot().addLayer(layer)   # bottom of the layer list

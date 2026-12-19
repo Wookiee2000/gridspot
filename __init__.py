@@ -1,3 +1,3 @@
 def classFactory(iface):
-    from .plugin import HamLoggerPlugin
-    return HamLoggerPlugin(iface)
+    from .plugin import GridSpotPlugin
+    return GridSpotPlugin(iface)

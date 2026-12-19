@@ -531,7 +531,7 @@ def iota_warnings(iota, header=None):
         out.append("The NEWCOMER overlay is for single-operator entries only.")
     if str((header or {}).get("CATEGORY-OPERATOR", "")).upper() == "MULTI-OP":
         out.append("RSGB IOTA multi-operator entries are MULTI-1 or MULTI-2 with a "
-                   "transmitter number on every QSO line, which Ham Logger does not "
+                   "transmitter number on every QSO line, which GridSpot does not "
                    "write: choose the category on the RSGB upload page.")
     return out
 
@@ -553,7 +553,7 @@ def iota_from_parsed(header, qsos):
 
 
 def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
-              leave_out_dupes=False, created_by="Ham Logger", exch_tokens=1,
+              leave_out_dupes=False, created_by="GridSpot", exch_tokens=1,
               mode_codes=None, exch_pad="-", iota=None):
     """Cabrillo text for the QSOs in [start_utc, end_utc].
 
@@ -699,7 +699,7 @@ def build_dupe_sheet(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
         groups.setdefault(key, []).append(r)
 
     out = [
-        "Ham Logger dupe sheet",
+        "GridSpot dupe sheet",
         f"Contest:   {to_ascii(h.get('CONTEST', ''))[0] or '-'}",
         f"Callsign:  {clean_call(h.get('CALLSIGN', '')) or '-'}",
         f"Period:    {fmt_period(start_utc, end_utc)}",
