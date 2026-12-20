@@ -419,6 +419,11 @@ automatically the first time v0.2.9 opens it (a column is added through the data
 rewritten); the existing QSOs keep every value and simply have empty exchanges. v0.2.8 reads and writes fields by
 name and leaves the new ones empty, so going back to it should still work.
 
+## Problems and the message log
+If something goes wrong in the background, for example the undo after a failed ADIF import write, or a message that
+cannot be shown on the message bar while QGIS is closing, GridSpot writes it to the **GridSpot** tab of the QGIS Log
+Messages panel (View ▸ Panels ▸ Log Messages). Please include anything shown there when reporting an issue.
+
 ## Licence
 GridSpot is free software, licensed under the GNU General Public License, version 2 or (at your option) any later
 version (GPL-2.0-or-later). The full text of the GNU GPL version 2 is in the `LICENSE` file included with the plugin.
