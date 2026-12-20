@@ -172,6 +172,18 @@ def parse_adif(data):
 # ADIF exporter
 # ---------------------------------------------------------------------------
 
+# Application-defined field for the multi-operator transmitter number
+# (ADIF 3.1.5 has no standard field for it; APP_{PROGRAMID}_{FIELDNAME}).
+ADIF_TX_FIELD = "APP_GRIDSPOT_TX"
+
+
+def adif_tx(rec):
+    """Transmitter number from a parsed ADIF record (APP_GRIDSPOT_TX) as an
+    int 0-9, or None when absent or not a single digit."""
+    v = str(rec.get(ADIF_TX_FIELD, "") or "").strip()
+    return int(v) if v.isdigit() and len(v) == 1 else None
+
+
 def _fmt_tag(name, value):
     if value is None:
         return ""
@@ -186,7 +198,8 @@ def format_adif(records, program_id="GridSpot"):
     """
     Serialize a list of QSO dicts (using plugin field names) to ADIF 3.1.4 text.
     Expected keys per record: callsign, utc_datetime, freq_khz, band, mode,
-    rst_sent, rst_rcvd, grid, comment; optional exch_sent, exch_rcvd.
+    rst_sent, rst_rcvd, grid, comment; optional exch_sent, exch_rcvd,
+    tx_num (transmitter number, written as APP_GRIDSPOT_TX).
     """
     now_str = datetime.now(timezone.utc).strftime("%Y%m%d %H%M%S")
     lines = [
@@ -234,6 +247,12 @@ def format_adif(records, program_id="GridSpot"):
             if value.isdigit():
                 tags.append(_fmt_tag(tag, str(int(value))))
             tags.append(_fmt_tag(f"{tag}_STRING", value))
+        # Transmitter number (v0.3.3): ADIF 3.1 has no field for it, so it is
+        # an application-defined field with the Number type indicator.
+        tx = rec.get("tx_num")
+        tx = "" if tx is None else str(tx).strip()
+        if tx.isdigit():
+            tags.append(f"<{ADIF_TX_FIELD}:{len(tx)}:N>{tx}")
         line = " ".join(t for t in tags if t)
         if line:
             lines.append(f"{line} <EOR>")

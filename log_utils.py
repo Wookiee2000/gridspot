@@ -23,9 +23,20 @@ from collections import namedtuple
 QsoRecord = namedtuple(
     "QsoRecord",
     "fid utc call band mode freq rst_sent rst_rcvd grid comment lon lat "
-    "exch_sent exch_rcvd",
-    defaults=("", ""),        # contest exchange (v0.2.9); older code passes 12 values
+    "exch_sent exch_rcvd tx",
+    # contest exchange (v0.2.9) and transmitter number (v0.3.3, "" = none);
+    # older code passes 12 or 14 values
+    defaults=("", "", ""),
 )
+
+
+def tx_text(value):
+    """A transmitter number as the log shows it: "0"-"9", or "" for none
+    (None, NULL, blank, or anything that is not a whole number 0-9)."""
+    s = str(value if value is not None else "").strip()
+    if s.endswith(".0"):                 # an integer field read as a float
+        s = s[:-2]
+    return s if s.isdigit() and len(s) == 1 else ""
 
 RULE_BAND = "band"
 RULE_BAND_MODE = "band_mode"
@@ -286,6 +297,7 @@ SORT_KEYS = {
     "comment": lambda r: r.comment or "",
     "exch_sent": lambda r: r.exch_sent or "",
     "exch_rcvd": lambda r: r.exch_rcvd or "",
+    "tx": lambda r: r.tx or "",
 }
 
 

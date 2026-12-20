@@ -54,6 +54,7 @@ from qgis.PyQt.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -98,7 +99,7 @@ from qgis.gui import QgsMapTool
 
 from .adif_utils import (
     format_adif, freq_khz_to_band, latlon_to_maidenhead, maidenhead_to_latlon,
-    parse_adif, parse_location,
+    parse_adif, parse_location, adif_tx,
 )
 from . import spot_sources as ss
 from . import log_utils as lu
@@ -172,6 +173,26 @@ EXCH_SENT_PLACEHOLDER = "e.g. 001 or IO91"
 EXCH_RCVD_PLACEHOLDER = "exchange received"
 # Contest exchange fields (v0.2.9), added to older GeoPackages when missing
 QSO_EXCH_FIELDS = ["exch_sent", "exch_rcvd"]
+# Transmitter number per QSO (v0.3.3, multi-operator logs): integer, NULL = none
+QSO_TX_FIELD = "tx_num"
+SETTINGS_CONTEST_TX_KEY = "gridspot/contest_tx"
+# Log tab "Entry:" picker (v0.3.3): (label, CATEGORY-OPERATOR, CATEGORY-TRANSMITTER),
+# shared with the Cabrillo export dialog's two category fields
+ENTRY_SINGLE, ENTRY_MS, ENTRY_M2, ENTRY_MM = "single", "ms", "m2", "mm"
+ENTRY_TYPES = [
+    (ENTRY_SINGLE, "Single op", "SINGLE-OP", "ONE"),
+    (ENTRY_MS, "Multi-single (M/S)", "MULTI-OP", "ONE"),
+    (ENTRY_M2, "Multi-two (M/2)", "MULTI-OP", "TWO"),
+    (ENTRY_MM, "Multi-multi (M/M)", "MULTI-OP", "UNLIMITED"),
+]
+ENTRY_TX = (ENTRY_MS, ENTRY_M2)          # entries with a transmitter number (0 or 1)
+
+
+def entry_from_categories(operator, transmitter):
+    """Entry key for Cabrillo CATEGORY-OPERATOR / CATEGORY-TRANSMITTER values."""
+    if str(operator or "").upper() != "MULTI-OP":
+        return ENTRY_SINGLE
+    return {"ONE": ENTRY_MS, "TWO": ENTRY_M2}.get(str(transmitter or "").upper(), ENTRY_MM)
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]     # not locale-dependent
 MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -378,6 +399,7 @@ def _adif_record_values(rec):
         # contest exchange: the free-text form wins over the serial number
         "exch_sent":    rec.get("STX_STRING", "") or rec.get("STX", ""),
         "exch_rcvd":    rec.get("SRX_STRING", "") or rec.get("SRX", ""),
+        **({QSO_TX_FIELD: adif_tx(rec)} if adif_tx(rec) is not None else {}),
     }, coords
 
 
@@ -651,8 +673,9 @@ LOG_COLUMNS = [
     ("UTC", "utc"), ("Callsign", "call"), ("Band", "band"), ("Mode", "mode"),
     ("Freq (kHz)", "freq"), ("Sent", "rst_sent"), ("Rcvd", "rst_rcvd"),
     ("Grid", "grid"), ("Exch sent", "exch_sent"), ("Exch rcvd", "exch_rcvd"),
-    ("Comment", "comment"),
+    ("Tx", "tx"), ("Comment", "comment"),
 ]
+LOG_TX_COL = [f for _h, f in LOG_COLUMNS].index("tx")
 DUPE_ROW_COLOUR = QColor("#FFCDD2")
 SPOT_WORKED_TEXT = {lu.SPOT_NEW: "New", lu.SPOT_NEW_BAND: "New band",
                     lu.SPOT_WORKED: "Worked"}
@@ -668,7 +691,8 @@ def read_qso_records(gpkg_path, layer_name="qso_log"):
         return []
     from osgeo import gdal, ogr
     names = ("callsign", "utc_datetime", "band", "mode", "freq_khz",
-             "rst_sent", "rst_rcvd", "grid", "comment", "exch_sent", "exch_rcvd")
+             "rst_sent", "rst_rcvd", "grid", "comment", "exch_sent", "exch_rcvd",
+             QSO_TX_FIELD)
     out = []
     with gdal.ExceptionMgr(useExceptions=True), ogr.ExceptionMgr(useExceptions=True):
         ds = gdal.OpenEx(gpkg_path, gdal.OF_VECTOR)
@@ -689,7 +713,7 @@ def read_qso_records(gpkg_path, layer_name="qso_log"):
                     lon, lat = g.GetX(), g.GetY()
                 out.append(lu.QsoRecord(f.GetFID(), v[1], lu.normalise_call(v[0]),
                                         v[2], v[3], v[4], v[5], v[6], v[7], v[8],
-                                        lon, lat, v[9], v[10]))
+                                        lon, lat, v[9], v[10], lu.tx_text(v[11])))
         finally:
             ds = None
     return out
@@ -1062,6 +1086,18 @@ class GridSpotDockWidget(QDockWidget):
         self.exch_rcvd_label = QLabel("Exch Rcvd:")
         self._exch_widgets = (self.exch_sent_label, exch_sent_row,
                               self.exch_rcvd_label, self.exch_rcvd_edit)
+        # Transmitter number (v0.3.3): contest mode with an M/S or M/2 entry
+        self.tx_spin = QSpinBox()
+        self.tx_spin.setRange(0, 1)
+        self.tx_spin.setValue(min(1, max(0, self.settings.value(
+            SETTINGS_CONTEST_TX_KEY, 0, type=int))))
+        self.tx_spin.setToolTip(
+            "Transmitter number (0 or 1) saved with each QSO for a multi-single or "
+            "multi-two entry: the run or mult station (M/S), or the first or second "
+            "transmitter (M/2). Written at the end of each Cabrillo QSO line. "
+            "Kept for the next QSO.")
+        self.tx_label = QLabel("Tx:")
+        self._tx_widgets = (self.tx_label, self.tx_spin)
 
         form.addRow("Home QTH:", qth_row)
         form.addRow("", self.home_qth_info)
@@ -1075,6 +1111,7 @@ class GridSpotDockWidget(QDockWidget):
         form.addRow("RST Rcvd:", self.rst_rcvd_edit)
         form.addRow(self.exch_sent_label, exch_sent_row)
         form.addRow(self.exch_rcvd_label, self.exch_rcvd_edit)
+        form.addRow(self.tx_label, self.tx_spin)
         form.addRow("Grid:", self.grid_edit)
         form.addRow("Beam:", self.beam_label)
         form.addRow(self.ql_pick_btn, self.ql_pick_label)   # button in the label column
@@ -1311,6 +1348,16 @@ class GridSpotDockWidget(QDockWidget):
             "With no duration the contest has no end.")
         contest_form.addRow("", self.contest_end_label)
         contest_form.addRow("Dupe rule:", self.contest_rule_combo)
+        self.entry_combo = QComboBox()
+        for key, label, _op, _tx in ENTRY_TYPES:
+            self.entry_combo.addItem(label, key)
+        self.entry_combo.setToolTip(
+            "Your entry category: the same setting as Category operator and Category "
+            "transmitter in the Cabrillo export dialog. Multi-single and multi-two "
+            "show a Tx box in Quick Log for the transmitter number (0 or 1).")
+        self.entry_combo.setCurrentIndex(
+            max(0, self.entry_combo.findData(self._entry_from_settings())))
+        contest_form.addRow("Entry:", self.entry_combo)
         self.export_cabrillo_btn = QPushButton("Export Cabrillo…")
         self.export_cabrillo_btn.setToolTip(
             "Write the QSOs in the contest period as a Cabrillo 3.0 log for the "
@@ -1389,6 +1436,8 @@ class GridSpotDockWidget(QDockWidget):
         self._apply_preset(initial=True)
         self.contest_preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         self.exch_sent_edit.editingFinished.connect(self._remember_fixed_sent)
+        self.entry_combo.currentIndexChanged.connect(self._on_entry_changed)
+        self.tx_spin.valueChanged.connect(self._on_tx_changed)
         self._update_contest_widgets()
         self._update_contest_end_label()
         if self.is_contest_on():        # first serial once the panel is up
@@ -1426,7 +1475,8 @@ class GridSpotDockWidget(QDockWidget):
                 QgsField("rst_rcvd",    QVariant.String),
                 QgsField("grid",        QVariant.String),
                 QgsField("comment",     QVariant.String),
-            ] + [QgsField(n, QVariant.String) for n in QSO_EXCH_FIELDS])
+            ] + [QgsField(n, QVariant.String) for n in QSO_EXCH_FIELDS]
+              + [QgsField(QSO_TX_FIELD, QVariant.Int)])
             mem.updateFields()
             opts = QgsVectorFileWriter.SaveVectorOptions()
             opts.driverName = "GPKG"
@@ -1449,19 +1499,22 @@ class GridSpotDockWidget(QDockWidget):
         return self.qso_layer
 
     def _add_missing_qso_fields(self, layer):
-        """Logs made before v0.2.9 have no contest-exchange columns: add them
-        (ALTER TABLE … ADD COLUMN through the provider, so existing rows keep
-        every value and get NULL here).  Returns the names added."""
-        missing = [n for n in QSO_EXCH_FIELDS if layer.fields().indexFromName(n) < 0]
+        """Logs made before v0.2.9 have no contest-exchange columns, and logs
+        made before v0.3.3 no transmitter number: add them (ALTER TABLE … ADD
+        COLUMN through the provider, so existing rows keep every value and
+        get NULL here).  Returns the names added."""
+        types = dict({n: QVariant.String for n in QSO_EXCH_FIELDS},
+                     **{QSO_TX_FIELD: QVariant.Int})
+        missing = [n for n in types if layer.fields().indexFromName(n) < 0]
         if not missing:
             return []
         ok = layer.dataProvider().addAttributes(
-            [QgsField(n, QVariant.String) for n in missing])
+            [QgsField(n, types[n]) for n in missing])
         layer.updateFields()
         if not ok:
             self.log_status.setText(
-                "⚠ Could not add the contest exchange fields to the QSO log "
-                f"({self._provider_error(layer)}); exchanges will not be saved.")
+                "⚠ Could not add the contest exchange / transmitter fields to the QSO "
+                f"log ({self._provider_error(layer)}); they will not be saved.")
             return []
         return missing
 
@@ -1969,6 +2022,7 @@ class GridSpotDockWidget(QDockWidget):
         contest = self.is_contest_on()
         exch_sent = self.exch_sent_edit.text().strip().upper() if contest else ""
         exch_rcvd = self.exch_rcvd_edit.text().strip().upper() if contest else ""
+        tx = str(self.tx_spin.value()) if self.tx_in_use() else ""
 
         feat = self._new_qso_feature(layer, target_pt, {
             "callsign":     callsign,
@@ -1982,6 +2036,7 @@ class GridSpotDockWidget(QDockWidget):
             "comment":      self.comment_edit.text().strip(),
             "exch_sent":    exch_sent,
             "exch_rcvd":    exch_rcvd,
+            QSO_TX_FIELD:   int(tx) if tx else None,
         })
         if not layer.dataProvider().addFeature(feat):
             err = self._provider_error(layer)
@@ -1995,7 +2050,7 @@ class GridSpotDockWidget(QDockWidget):
         self._add_logged_record(lu.QsoRecord(
             feat.id(), utc_now, callsign, band, mode, self.freq_edit.text().strip(),
             self.rst_sent_edit.text().strip(), self.rst_rcvd_edit.text().strip(),
-            grid, self.comment_edit.text().strip(), lon, lat, exch_sent, exch_rcvd))
+            grid, self.comment_edit.text().strip(), lon, lat, exch_sent, exch_rcvd, tx))
 
         # Add great-circle path
         home_pt = self._get_home_point()
@@ -2077,6 +2132,7 @@ class GridSpotDockWidget(QDockWidget):
         self._hook_log_layer()
         self._log_index = lu.LogIndex(records)
         self.log_model.set_records(records, self._contest_dupes(records))
+        self._update_tx_column()
         self.apply_log_filter()
         self.update_worked_indicator()
         self._refresh_spot_worked_markers()
@@ -2091,11 +2147,66 @@ class GridSpotDockWidget(QDockWidget):
         self._log_index.add(rec)
         records = self.log_model.records + [rec]
         self.log_model.set_records(records, self._contest_dupes(records))
+        self._update_tx_column()
         self.apply_log_filter()
         self._refresh_spot_worked_markers()
 
+    def _update_tx_column(self):
+        """The Tx column is shown only when some QSO has a transmitter number."""
+        self.log_view.setColumnHidden(
+            LOG_TX_COL, not any(r.tx for r in self.log_model.records))
+
     def is_contest_on(self):
         return self.contest_check.isChecked()
+
+    # -- multi-operator entry and transmitter number (v0.3.3) ---------------
+    def entry_type(self):
+        return self.entry_combo.currentData()
+
+    def _entry_from_settings(self):
+        st = self.settings
+        op = st.value(SETTINGS_CABRILLO_PREFIX + "CATEGORY-OPERATOR",
+                      cab.CATEGORY_DEFAULTS["CATEGORY-OPERATOR"], type=str)
+        tx = st.value(SETTINGS_CABRILLO_PREFIX + "CATEGORY-TRANSMITTER",
+                      cab.CATEGORY_DEFAULTS["CATEGORY-TRANSMITTER"], type=str)
+        return entry_from_categories(op, tx)
+
+    def sync_entry_from_settings(self):
+        """Show the entry the saved Cabrillo categories describe (after the
+        export dialog changed them)."""
+        key = self._entry_from_settings()
+        i = self.entry_combo.findData(key)
+        if i >= 0 and i != self.entry_combo.currentIndex():
+            self.entry_combo.blockSignals(True)
+            self.entry_combo.setCurrentIndex(i)
+            self.entry_combo.blockSignals(False)
+        self._update_tx_widgets()
+
+    def _on_entry_changed(self, _index=None):
+        """Entry picked on the Log tab: save it as the Cabrillo categories.
+        A category the picker cannot show (e.g. CHECKLOG, or LIMITED for a
+        multi-multi) is kept while the entry it maps to is unchanged."""
+        key = self.entry_type()
+        if key != self._entry_from_settings():
+            for k, _label, op, tx in ENTRY_TYPES:
+                if k == key:
+                    self.settings.setValue(SETTINGS_CABRILLO_PREFIX + "CATEGORY-OPERATOR", op)
+                    self.settings.setValue(SETTINGS_CABRILLO_PREFIX + "CATEGORY-TRANSMITTER",
+                                           tx)
+        self._update_tx_widgets()
+
+    def tx_in_use(self):
+        """Quick Log records a transmitter number: contest mode with an
+        M/S or M/2 entry (the Cabrillo log then needs 0 or 1 per QSO)."""
+        return self.is_contest_on() and self.entry_type() in ENTRY_TX
+
+    def _update_tx_widgets(self):
+        on = self.tx_in_use()
+        for w in self._tx_widgets:
+            w.setVisible(on)
+
+    def _on_tx_changed(self, value):
+        self.settings.setValue(SETTINGS_CONTEST_TX_KEY, int(value))
 
     def contest_rule(self):
         return self.contest_rule_combo.currentData() or lu.RULE_BAND
@@ -2434,7 +2545,8 @@ class GridSpotDockWidget(QDockWidget):
             split = cab.period_split(records, s, e)
             return (len(split.inside), len(cab.dupe_entries(split.inside, rule)),
                     len(split.outside) + len(split.no_time),
-                    len(cab.missing_exchange(split.inside)))
+                    len(cab.missing_exchange(split.inside)),
+                    len(cab.missing_tx(split.inside)))
 
         dlg = CabrilloExportDialog(self, values, start, end,
                                    self.contest_rule_combo.currentText(),
@@ -2446,6 +2558,7 @@ class GridSpotDockWidget(QDockWidget):
             return None
         v = dlg.values()
         self._save_cabrillo_settings(v["header"], v["path"])
+        self.sync_entry_from_settings()       # categories may have changed the entry
         self._save_cabrillo_iota(v.get("iota"))
         self._save_cabrillo_period(v, basis, key)
         self._refresh_contest_window()        # the duration may have changed
@@ -2569,6 +2682,7 @@ class GridSpotDockWidget(QDockWidget):
             w.setEnabled(on)
         for w in self._exch_widgets:
             w.setVisible(on)
+        self._update_tx_widgets()
         if not on and self.log_dupes_check.isChecked():
             self.log_dupes_check.blockSignals(True)
             self.log_dupes_check.setChecked(False)
@@ -2862,7 +2976,8 @@ class GridSpotDockWidget(QDockWidget):
 
         names = ["callsign", "utc_datetime", "freq_khz", "band", "mode",
                  "rst_sent", "rst_rcvd", "grid", "comment"]
-        names += [n for n in QSO_EXCH_FIELDS if layer.fields().indexFromName(n) >= 0]
+        names += [n for n in QSO_EXCH_FIELDS + [QSO_TX_FIELD]
+                  if layer.fields().indexFromName(n) >= 0]
         request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
         records = [
             {n: _text(f[n]) for n in names}   # NULL → "" (never "NULL" in ADIF)

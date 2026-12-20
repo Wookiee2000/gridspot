@@ -166,7 +166,8 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
                  exchange_expected=False):
         """*values*: header tag → text; *start*/*end*: QDateTime (UTC);
         *count_fn(start_utc, end_utc)* → (QSOs, dupes) or (QSOs, dupes,
-        outside, missing exchange) for the info line;
+        outside, missing exchange[, missing transmitter number]) for the
+        info line;
         *iota*: starting values for the IOTA group (RSGB IOTA preset only;
         None = no IOTA group); *duration*: minutes in the Duration fields
         (0/None = not set); *preset_duration*: the preset's nominal duration
@@ -177,7 +178,8 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
         self.count_fn = count_fn
         self.exchange_expected = exchange_expected
         self.preset_duration = preset_duration or 0
-        self.counts = None            # (in period, dupes, outside, missing exchange)
+        self.counts = None            # (in period, dupes, outside, missing exchange,
+                                      #  missing transmitter number)
         self.edits, self.combos = {}, {}
 
         form_widget = QWidget()
@@ -211,7 +213,9 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
                     nice = ctag.replace("CATEGORY-", "").capitalize()
                     form.addRow(f"Category {nice.lower()}:", c)
         self.combos["CATEGORY-TRANSMITTER"].setToolTip(
-            "Required for multi-operator entries; '(not given)' leaves the tag out")
+            "Required for multi-operator entries; '(not given)' leaves the tag out. "
+            "MULTI-OP with ONE or TWO (M/S, M/2) writes each QSO's transmitter "
+            "number (0 or 1) at the end of its line.")
         self.iota_enabled = iota is not None
         self.iota_box = self._build_iota_group(iota)
         form.addRow(self.iota_box)
@@ -278,6 +282,8 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
         self._connect_period()
         self.start_edit.dateTimeChanged.connect(self._update_count)
         self.end_edit.dateTimeChanged.connect(self._update_count)
+        for tag in ("CATEGORY-OPERATOR", "CATEGORY-TRANSMITTER"):
+            self.combos[tag].currentIndexChanged.connect(self._update_count)
         self._update_count()
 
     def _build_iota_group(self, iota):
@@ -424,7 +430,8 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
                                   to_log_utc(self.end_edit.dateTime())))
         n, d = got[0], got[1]
         outside, missing = (got[2], got[3]) if len(got) >= 4 else (None, 0)
-        self.counts = (n, d, outside, missing)
+        no_tx = got[4] if len(got) >= 5 else 0
+        self.counts = (n, d, outside, missing, no_tx)
         self.count_label.setText(f"{n} QSO{'' if n == 1 else 's'} in the period, "
                                  f"{d} dupe{'' if d == 1 else 's'}")
         info = []
@@ -432,20 +439,46 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
             info.append(f"{n} to export; {outside} outside the period left out.")
         if self._warn_missing():
             info.append(f"{missing} in the period with no received exchange.")
+        if self._warn_missing_tx():
+            info.append(f"{no_tx} in the period with no transmitter number "
+                        "(this category needs 0 or 1 on every QSO line).")
         if n == 0:
             info.append("No QSOs in the period: check the start and end (UTC).")
         self.period_info_label.setText(" ".join(info))
         self.period_info_label.setStyleSheet(
-            "color: #C62828;" if n == 0 else ("color: #B26A00;" if self._warn_missing()
-                                              else ""))
+            "color: #C62828;" if n == 0 else (
+                "color: #B26A00;" if self._warn_missing() or self._warn_missing_tx()
+                else ""))
 
     def _warn_missing(self):
         """Missing-exchange warning applies: some QSOs in the period have no
         received exchange, and either others do or a preset expects one."""
         if not self.counts:
             return False
-        n, _d, _o, missing = self.counts
+        n, _d, _o, missing = self.counts[:4]
         return missing > 0 and (missing < n or self.exchange_expected)
+
+    def _warn_missing_tx(self):
+        """Missing-transmitter-number warning applies: the category writes
+        the transmitter ID column (MULTI-OP with ONE or TWO) and some QSOs
+        in the period have none."""
+        return (bool(self.counts) and len(self.counts) > 4 and self.counts[4] > 0
+                and cab.tx_id_required(self.header()))
+
+    def confirm_missing_tx(self, missing, total):
+        """Ask about QSOs with no transmitter number: True = export anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("GridSpot — missing transmitter number")
+        box.setText(f"{missing} of the {total} QSOs in the period have no transmitter "
+                    "number. This category needs 0 or 1 at the end of every QSO line; "
+                    "they are written as '?'.")
+        box.setInformativeText("Export anyway?")
+        export_btn = box.addButton("Export anyway", QMessageBox.AcceptRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is export_btn
 
     def confirm_missing_exchange(self, missing, total):
         """Ask about QSOs with no received exchange: True = export anyway."""
@@ -494,8 +527,11 @@ class CabrilloExportDialog(PeriodFieldsMixin, QDialog):
             if warnings and not self.confirm_iota(warnings):
                 return                      # Cancel: back to the dialog
         if self._warn_missing():
-            n, _d, _o, missing = self.counts
+            n, _d, _o, missing = self.counts[:4]
             if not self.confirm_missing_exchange(missing, n):
+                return                      # Cancel: back to the dialog
+        if self._warn_missing_tx():
+            if not self.confirm_missing_tx(self.counts[4], self.counts[0]):
                 return                      # Cancel: back to the dialog
         super().accept()
 
