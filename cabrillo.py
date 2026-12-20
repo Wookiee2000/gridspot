@@ -22,6 +22,11 @@ Choices (also in README.md):
   • If no QSO in the period has an RST, or none has an exchange, those
     columns are left out of every line; a QSO missing one that others have
     gets "-" so the columns stay aligned, with a warning.
+  • Transmitter ID (v0.3.3): the spec's last QSO column "t" (0 or 1) is
+    written only for multi-operator one- or two-transmitter entries
+    (CATEGORY-OPERATOR: MULTI-OP with CATEGORY-TRANSMITTER: ONE or TWO, i.e.
+    M/S and M/2).  Single-op and multi-multi logs never get it.  A QSO with
+    no transmitter number gets "?" and a warning.
 """
 
 import re
@@ -53,6 +58,42 @@ CATEGORY_CHOICES = OrderedDict([
     ("CATEGORY-TRANSMITTER", ["ONE", "TWO", "LIMITED", "UNLIMITED", "SWL", ""]),
 ])
 CATEGORY_DEFAULTS = {k: v[0] for k, v in CATEGORY_CHOICES.items()}
+
+# Transmitter number (v0.3.3).  WWROF QSO data page: "t" identifies the
+# RUN/MULT or RUN1/RUN2 station in one- or two-transmitter categories (M/2,
+# CQ WW M/S); it is 0 or 1 and is not used for single-op or multi-multi.
+TX_ID_TRANSMITTERS = ("ONE", "TWO")          # with MULTI-OP: column required
+TX_ID_VALUES = ("0", "1")
+MULTI_TRANSMITTERS = ("ONE", "TWO", "LIMITED", "UNLIMITED")   # Quick Log Tx box
+TX_MAX = 9                                   # stored range when no column is written
+
+
+def _cat(header, tag):
+    return str((header or {}).get(tag, "") or "").strip().upper()
+
+
+def tx_id_required(header):
+    """True if the Cabrillo QSO lines need the transmitter ID column."""
+    return (_cat(header, "CATEGORY-OPERATOR") == "MULTI-OP"
+            and _cat(header, "CATEGORY-TRANSMITTER") in TX_ID_TRANSMITTERS)
+
+
+def multi_transmitter(header):
+    """True for a multi-operator entry with a transmitter category: the
+    Quick Log offers a transmitter number for each QSO."""
+    return (_cat(header, "CATEGORY-OPERATOR") == "MULTI-OP"
+            and _cat(header, "CATEGORY-TRANSMITTER") in MULTI_TRANSMITTERS)
+
+
+def tx_range(header):
+    """(lowest, highest) transmitter number for the category: 0-1 where the
+    Cabrillo column is written, else 0-9 (kept in the log and ADIF only)."""
+    return (0, 1) if tx_id_required(header) else (0, TX_MAX)
+
+
+def missing_tx(records):
+    """QSOs (from *records*) with no transmitter number."""
+    return [r for r in records if not lu.tx_text(getattr(r, "tx", ""))]
 
 TEXT_TAGS = ["CALLSIGN", "CONTEST", "GRID-LOCATOR", "LOCATION", "CLUB", "NAME",
              "ADDRESS", "EMAIL", "OPERATORS", "SOAPBOX", "CLAIMED-SCORE"]
@@ -540,10 +581,11 @@ def iota_warnings(iota, header=None):
     if iv["newcomer"] and str((header or {}).get("CATEGORY-OPERATOR", "")
                               ).upper() not in ("", "SINGLE-OP"):
         out.append("The NEWCOMER overlay is for single-operator entries only.")
-    if str((header or {}).get("CATEGORY-OPERATOR", "")).upper() == "MULTI-OP":
-        out.append("RSGB IOTA multi-operator entries are MULTI-1 or MULTI-2 with a "
-                   "transmitter number on every QSO line, which GridSpot does not "
-                   "write: choose the category on the RSGB upload page.")
+    if (_cat(header, "CATEGORY-OPERATOR") == "MULTI-OP"
+            and _cat(header, "CATEGORY-TRANSMITTER") not in TX_ID_TRANSMITTERS):
+        out.append("RSGB IOTA multi-operator entries are MULTI-1 (Category transmitter "
+                   "ONE) or MULTI-2 (TWO), with a transmitter number on every QSO line: "
+                   "choose ONE or TWO.")
     return out
 
 
@@ -591,6 +633,8 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
                    for r in rows)
     with_exch = any(str(r.exch_sent or "").strip() or str(r.exch_rcvd or "").strip()
                     for r in rows)
+    with_tx = tx_id_required(header)
+    n_notx = n_badtx = 0
 
     per_band = Counter()
     lines, n_nofreq, n_nomode, n_noexch, n_norst, n_badcall = [], 0, 0, 0, 0, 0
@@ -629,8 +673,16 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
         if with_exch and (not str(r.exch_sent or "").strip()
                           or not str(r.exch_rcvd or "").strip()):
             n_noexch += 1
+        tx = None
+        if with_tx:
+            tx = lu.tx_text(getattr(r, "tx", ""))
+            if not tx:
+                n_notx += 1
+                tx = "?"
+            elif tx not in TX_ID_VALUES:
+                n_badtx += 1
         lines.append(qso_line(freq, mode, date, time, mycall, rst_s, exch_s, call,
-                              rst_r, exch_r, with_rst, with_exch))
+                              rst_r, exch_r, with_rst, with_exch, tx))
         per_band[band or "?"] += 1
 
     if not mycall:
@@ -653,6 +705,12 @@ def build_log(records, header, start_utc, end_utc, rule=lu.RULE_BAND,
     if n_badcall:
         warnings.append(f"{n_badcall} callsign(s) had characters other than A-Z, 0-9 "
                         "and / removed.")
+    if n_notx:
+        warnings.append(f"{n_notx} QSO(s) have no transmitter number: written as '?' — "
+                        "set 0 or 1 before submitting.")
+    if n_badtx:
+        warnings.append(f"{n_badtx} QSO(s) have a transmitter number other than 0 or 1, "
+                        "which the Cabrillo spec does not allow.")
     for what in sorted(nonascii):
         warnings.append(f"Non-ASCII characters in a QSO {what} were transliterated.")
     if no_time:

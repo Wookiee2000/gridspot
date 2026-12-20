@@ -214,10 +214,13 @@ Notes on the RSGB presets (v0.2.11; all rules checked on 2026-12-18 against the 
   preset's Exch Sent and is used to check that every QSO sends it. An island station with no reference gets a
   warning with **Export anyway** / **Cancel**. Values are remembered for next time.
 
-  **Still chosen on the RSGB upload page**: the multi-operator categories **MULTI-1** and **MULTI-2**. They need a
-  transmitter number (0 or 1) at the end of every QSO line, which GridSpot does not record, so the export warns
-  when CATEGORY-OPERATOR is MULTI-OP. The RSGB page also says the header is overwritten by what you enter in the log
-  robot when you upload, so check the robot's dialogue.
+  **Multi-operator entries**: **MULTI-1** and **MULTI-2** are CATEGORY-OPERATOR MULTI-OP with CATEGORY-TRANSMITTER
+  ONE or TWO (Entry: Multi-single or Multi-two on the Log tab). They need a transmitter number (0 or 1) at the end of
+  every QSO line, which GridSpot records from v0.3.3 (see
+  [Multi-operator logs: transmitter number](#multi-operator-logs-transmitter-number)); the export warns about a
+  MULTI-OP entry with any other transmitter category. The category is still confirmed on the RSGB upload page: the
+  RSGB page says the header is overwritten by what you enter in the log robot when you upload, so check the robot's
+  dialogue.
 - Mixed-mode contests (1.8 MHz in February, IOTA) let you work a station once on CW and once on SSB on each band,
   hence per band and mode.
 
@@ -367,6 +370,30 @@ Nominal durations in the presets (official rules checked 2026-12-18):
 | ARRL DX CW / SSB | 48 h | 0000 Saturday – 2359 Sunday UTC |
 
 The generic serial-number contest and Custom / none have no duration: type your own.
+
+## Multi-operator logs: transmitter number
+From v0.3.3, GridSpot records which transmitter made each QSO, as multi-single and multi-two Cabrillo logs need
+(the [WWROF Cabrillo QSO spec](https://wwrof.org/cabrillo/cabrillo-qso-data/): a final column of 0 or 1 for
+MULTI-OP with CATEGORY-TRANSMITTER ONE or TWO; not used otherwise).
+
+- **Entry:** in the Log tab's contest section picks **Single op**, **Multi-single (M/S)**, **Multi-two (M/2)** or
+  **Multi-multi (M/M)**. It is the same setting as the Cabrillo dialog's CATEGORY-OPERATOR and
+  CATEGORY-TRANSMITTER (SINGLE-OP/ONE, MULTI-OP/ONE, MULTI-OP/TWO, MULTI-OP/UNLIMITED): change either and the other
+  follows. A category the picker cannot show exactly (e.g. LIMITED or CHECKLOG) is kept as you set it.
+- **Tx** on the Quick Log tab appears in contest mode with an M/S or M/2 entry. Set it to 0 or 1; it is remembered
+  between QSOs and after a restart, and saved with each QSO. Otherwise it is hidden and nothing is saved.
+- The number is stored in a new whole-number field, `tx_num`. An existing log gets the field the first time v0.3.3
+  opens it, in the same way as the exchange fields (nothing copied or rewritten; existing QSOs keep every value and
+  have no number).
+- The Log tab has a **Tx** column, hidden until at least one QSO has a transmitter number.
+- **Cabrillo**: for MULTI-OP with CATEGORY-TRANSMITTER ONE or TWO every QSO line ends with the transmitter number.
+  The dialog says how many QSOs in the period have none; they are written as `?` and Export asks **Export anyway** /
+  **Cancel**. Numbers other than 0 or 1 are flagged in the summary. Single-op, multi-multi and other logs are
+  byte-for-byte as in v0.3.2.
+- **ADIF** has no transmitter field, so export writes it as the application field `APP_GRIDSPOT_TX` (e.g.
+  `<APP_GRIDSPOT_TX:1:N>1`) and ADIF import reads it back. Logs without transmitter numbers export exactly as in
+  v0.3.2 (apart from the creation timestamp).
+- Dupe rules are unchanged: a station worked on transmitter 0 is still a dupe on transmitter 1.
 
 ## ADIF export by period
 From v0.3.1, **Export ADIF** opens a small dialog before asking where to save, so you can send just one contest's
