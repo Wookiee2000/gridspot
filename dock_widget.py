@@ -80,6 +80,7 @@ from qgis.core import (
     QgsGeometry,
     QgsLineSymbol,
     QgsMarkerSymbol,
+    QgsMessageLog,
     QgsNetworkAccessManager,
     QgsPalLayerSettings,
     QgsPointXY,
@@ -573,10 +574,15 @@ class AdifImportTask(QgsTask):
                         self.cancelled = True
                         return False
                     except Exception as exc:
+                        # A failed rollback must not hide the original write
+                        # error, so it is logged and the write still fails.
+                        # OGR exceptions are on here, so failures are RuntimeError.
                         try:
                             ds.RollbackTransaction()
-                        except Exception:
-                            pass
+                        except RuntimeError as rb_exc:
+                            QgsMessageLog.logMessage(
+                                f"ADIF import: rollback after a failed write also "
+                                f"failed: {rb_exc}", "GridSpot", Qgis.Warning)
                         self.write_failed = True
                         self.error = str(exc) or "write failed"
                         return False
@@ -960,10 +966,27 @@ class GridSpotDockWidget(QDockWidget):
         return result
 
     def _push_message(self, text, level, duration=10):
+        """Show text on the QGIS message bar; never raises.
+
+        If the bar is unavailable (e.g. no iface during shutdown or in
+        tests), the text goes to the GridSpot message log instead.
+        """
         try:
             self.iface.messageBar().pushMessage("GridSpot", text, level, duration)
-        except Exception:
-            pass
+            return
+        except Exception as exc:  # any failure here must not reach the user
+            reason = f"{type(exc).__name__}: {exc}"
+        self._log_message(text, level)
+        self._log_message(f"(shown here because the message bar was "
+                          f"unavailable: {reason})", Qgis.Info)
+
+    @staticmethod
+    def _log_message(text, level):
+        """Write to the GridSpot tab of the QGIS message log; never raises."""
+        try:
+            QgsMessageLog.logMessage(str(text), "GridSpot", level)
+        except Exception:  # last resort: nowhere left to report it
+            return
 
     def _build_ui(self):
         container = QWidget()
