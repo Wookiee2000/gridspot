@@ -4,6 +4,8 @@ By T Alwyn-Clark (G7JRD), g7jrd@hotmail.com. GridSpot was called Ham Logger up t
 
 QGIS 3.22+ plugin (tested target: 3.44). Open via Plugins > GridSpot, or the toolbar button.
 
+Source code: https://github.com/Wookiee2000/gridspot. Bug reports and suggestions: https://github.com/Wookiee2000/gridspot/issues.
+
 ## Install
 Plugins > Manage and Install Plugins > Install from ZIP > choose `gridspot.zip`, then enable "GridSpot".
 (Or copy the `gridspot` folder into your QGIS profile's `python/plugins/` folder and restart QGIS.)
@@ -416,3 +418,7 @@ v0.2.9 adds two text fields, `exch_sent` and `exch_rcvd`, to the QSO Log GeoPack
 automatically the first time v0.2.9 opens it (a column is added through the data provider; nothing is copied or
 rewritten); the existing QSOs keep every value and simply have empty exchanges. v0.2.8 reads and writes fields by
 name and leaves the new ones empty, so going back to it should still work.
+
+## Licence
+GridSpot is free software, licensed under the GNU General Public License, version 2 or (at your option) any later
+version (GPL-2.0-or-later). The full text of the GNU GPL version 2 is in the `LICENSE` file included with the plugin.
